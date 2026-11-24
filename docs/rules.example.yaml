@@ -1,0 +1,57 @@
+# Face Engine rules (docs/EXTENSIONS_SPEC.md §11). Copy this file to data/rules.yaml (config `rules_path`) and edit.
+# Without data/rules.yaml the engine simply runs with no rules. Edits are picked up while running (checked every 5 s);
+# a file that does not parse keeps the previous rules, and a single bad rule is skipped with a warning in the log.
+#
+# when: conditions (all must hold)
+#   type          event type or list: behaviour_started, zone_entered, door_crossed, zone_dwell, object_appeared, ...
+#                 "*" = any type except internal ones (rule_fired, rule_suppressed, notification_failed)
+#   person        a name, id:N, anon, unknown (anon or unnamed), known, "*" (anyone), "!Name" to exclude; a list = any
+#   place, place_kind, what, direction     strings (or lists); `what` also matches an object's vocabulary name/id
+#   min_duration / max_duration            90s, 10m, 2h, 1h30m
+#   between       "HH:MM-HH:MM" local time, may wrap midnight (QUOTE it: YAML reads 7:30 as a number)
+#   weekdays      [mon, tue, wed, thu, fri, sat, sun]
+#   data          {key: value} equality on the event's data (or a column such as direction)
+# Rule options: for (still ongoing after this long, cancelled by the paired end event or the person leaving),
+#   cooldown (per rule and person), quiet_hours ("HH:MM-HH:MM" or "off"), enabled (true/false).
+# Actions: notify (notifier instance names), message / title (templates), priority (min|low|default|high|urgent;
+#   urgent ignores quiet hours), snapshot (attach the newest frame).
+# Template fields: every event field (name, who, place_name, what, duration, ...), the event's data keys, plus
+#   duration_min, duration_h, elapsed_min, time (HH:MM), date, weekday, summary_text and today_<metric>
+#   (phone_minutes, couch_hours, sleep_hours, fridge_visits, homecomings, seen_minutes). Unknown fields render "?".
+# While notify_dry_run is on (the default) every notification is only logged.
+version: 1
+defaults:
+  cooldown: 10m              # per (rule, subject)
+  quiet_hours: "23:30-07:30" # local time, may wrap midnight; "off" disables
+  notify: [log]
+notifiers:                   # instance name -> {type, ...options}; secrets only as ${ENV}
+  log: {type: log}
+  phone: {type: ntfy, server: "https://ntfy.sh", topic: house-pranks, token: "${NTFY_TOKEN}"}   # placeholder until implemented
+rules:
+  - name: doomscroll
+    when: {type: behaviour_started, what: phone_use, place_kind: couch, person: "*"}
+    for: 10m                 # still ongoing after 10 min (cancelled by the paired behaviour_ended)
+    cooldown: 30m
+    actions:
+      - notify: [log, phone]
+        message: "{name} has been doom-scrolling on the {place_name} for {elapsed_min:.0f} min ({today_phone_minutes:.0f} today)"
+  - name: fridge_raid
+    when: {type: zone_entered, place_kind: fridge, between: "00:00-05:00"}
+    quiet_hours: "off"
+    actions: [{notify: [log], message: "Midnight snack #{today_fridge_visits} for {name} at {time}", snapshot: true}]
+  - name: homecoming
+    when: {type: door_crossed, place: front_door, direction: in, person: ["Alice", "id:7"]}
+    actions: [{notify: [log], message: "{name} came home"}]
+  - name: couch_potato
+    when: {type: zone_dwell, place_kind: couch, min_duration: 2h}
+    actions: [{notify: [log], message: "{name} has been on the couch for {duration_h:.1f} h"}]
+  - name: mug_thief            # a drag-a-box object (Objects page) that appears next to someone else
+    when: {type: object_appeared, what: "Sam's mug", person: ["*", "!Sam"]}
+    cooldown: 1h
+    actions: [{notify: [log], message: "{who} has Sam's mug ({time})"}]
+  - name: stranger_at_night
+    when: {type: unknown_appeared, between: "00:00-06:00"}
+    actions: [{notify: [log], message: "Someone unknown is up at {time}", priority: urgent, snapshot: true}]
+  - name: nightly
+    when: {type: daily_summary}
+    actions: [{notify: [log], message: "{summary_text}"}]

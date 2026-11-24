@@ -9,40 +9,40 @@ import logging
 import os
 import sys
 import warnings
-from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 
 
-def _setup_logging(cfg):
-    log_dir = ROOT / "data"
-    log_dir.mkdir(exist_ok=True)
-    handlers = [RotatingFileHandler(log_dir / "faceengine.log", maxBytes=2_000_000, backupCount=2, encoding="utf-8")]
-    if sys.stderr is not None:
-        handlers.append(logging.StreamHandler())
-    logging.basicConfig(level=getattr(logging, cfg.log_level.upper(), logging.INFO), handlers=handlers,
-                        format="%(asctime)s %(levelname).1s %(name)s: %(message)s", datefmt="%H:%M:%S")
-    for noisy in ("ultralytics", "modelopt", "onnxscript"):
-        logging.getLogger(noisy).setLevel(logging.ERROR)
-
-
 def main(argv=None):
     warnings.filterwarnings("ignore")
     sys.path.insert(0, str(ROOT))
     from faceengine.config import Config
+    from faceengine.logsetup import setup_logging
+    from faceengine.redact import mask_text, mask_url
     cfg = Config()
-    cfg.load_settings()
+    setup_logging(cfg)                    # provisional: a bad setting / --set is logged, not a silent crash
+    try:
+        cfg.load_settings()
+    except Exception as e:                # malformed settings.json / a stored value of the wrong type: like run.py,
+        # a usage error with its cause in data/faceengine.log (under pythonw there is no stderr; the launcher
+        # shows the log tail on an error exit). Not started on half-applied settings.
+        logging.getLogger("faceengine").error("bad configuration in %s: %s", Config.SETTINGS, mask_text(str(e)))
+        return 2
     args = list(sys.argv[1:] if argv is None else argv)
     for i, a in enumerate(args):          # minimal CLI: --source X, --set k=v
         if a == "--source" and i + 1 < len(args):
             cfg.source = args[i + 1]
         if a == "--set" and i + 1 < len(args):
             k, _, v = args[i + 1].partition("=")
-            cfg.set(k, v)
-    _setup_logging(cfg)
-    logging.getLogger("faceengine").info("---- starting GUI (source=%s) ----", cfg.source)
+            try:
+                cfg.set(k.strip(), v.strip())
+            except (KeyError, ValueError) as e:   # the app still starts; the bad override is ignored
+                logging.getLogger("faceengine").warning("ignoring --set %s: %s", mask_text(k.strip()),
+                                                        mask_text(str(e)))
+    setup_logging(cfg)                    # re-level from the configuration (replaces its own handlers)
+    logging.getLogger("faceengine").info("---- starting GUI (source=%s) ----", mask_url(cfg.source))
 
     os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
     from PySide6.QtCore import Qt

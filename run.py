@@ -26,13 +26,20 @@ def main():
     ap.add_argument("--no-grouping", action="store_true", help="do not pool/cluster unknown faces")
     a = ap.parse_args()
 
+    from faceengine.logsetup import setup_logging
+    from faceengine.redact import mask_text, mask_url
     cfg = Config()
-    cfg.load_settings()
-    if a.config:
-        cfg.load_yaml(a.config)
-    for kv in a.set:
-        k, _, v = kv.partition("=")
-        cfg.set(k.strip(), v.strip())
+    setup_logging(cfg)                    # provisional (default log_level): configuration errors reach the log
+    try:
+        cfg.load_settings()
+        if a.config:
+            cfg.load_yaml(a.config)
+        for kv in a.set:
+            k, _, v = kv.partition("=")
+            cfg.set(k.strip(), v.strip())
+    except Exception as e:                # unknown key, bad value, unreadable / malformed file: a usage error
+        logging.getLogger("faceengine").error("bad configuration: %s", mask_text(str(e)))
+        sys.exit(2)
     if a.source is not None:
         cfg.source = a.source
     if a.no_display:
@@ -40,17 +47,8 @@ def main():
     if a.no_grouping:
         cfg.group_unknowns = False
 
-    from logging.handlers import RotatingFileHandler
-    log_dir = Path(__file__).resolve().parent / "data"
-    log_dir.mkdir(exist_ok=True)
-    handlers = [RotatingFileHandler(log_dir / "faceengine.log", maxBytes=2_000_000, backupCount=2, encoding="utf-8")]
-    if sys.stderr is not None:  # None under pythonw (the .exe launcher)
-        handlers.append(logging.StreamHandler())
-    logging.basicConfig(level=getattr(logging, cfg.log_level.upper(), logging.INFO), handlers=handlers,
-                        format="%(asctime)s %(levelname).1s %(name)s: %(message)s", datefmt="%H:%M:%S")
-    logging.getLogger("faceengine").info("---- starting (source=%s) ----", cfg.source)
-    for noisy in ("ultralytics", "modelopt", "onnxscript"):
-        logging.getLogger(noisy).setLevel(logging.ERROR)
+    setup_logging(cfg)                    # re-level from the configuration (replaces its own handlers)
+    logging.getLogger("faceengine").info("---- starting (source=%s) ----", mask_url(cfg.source))
 
     from faceengine.engine import Engine
     from faceengine.ui import App, run_headless

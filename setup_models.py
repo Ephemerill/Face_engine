@@ -2,6 +2,8 @@
 
     python setup_models.py               # everything (default YOLO: yolo26m-pose)
     python setup_models.py --yolo yolo26l-pose
+    python setup_models.py --skip-yolo --yoloe yoloe-26n-seg     # smaller scene detector
+    python setup_models.py --skip-yoloe                          # no scene (object) detector
 
 Produces in ./models:
     yolo26*-pose.engine         person detector + 17 keypoints (TensorRT FP16, RTX GPU)
@@ -9,14 +11,22 @@ Produces in ./models:
     adaface_ir101_wf12m.onnx    face recogniser #1 (AdaFace IR-101, WebFace12M)
     arcface_r100_glint360k.onnx face recogniser #2 (ArcFace R100, Glint360K)  [score fusion]
     osnet_ain_x1_0.onnx         person re-identification (OSNet-AIN, MSMT17+Duke+CUHK03)
+    yoloe-26s-seg.pt            open-vocabulary scene detector (objects, doors, furniture), exported to
+                                _cache/onnx/yoloe-26s-seg_v<hash>_<w>x<h>.onnx + .json [+ _cache/trt engine]
 
-Downloads are only parsed with safe loaders (weights_only=True / ONNX protobuf).
+Downloads are only parsed with safe loaders (weights_only=True / ONNX protobuf), except the Ultralytics `.pt`
+checkpoints (YOLO pose, YOLOE), whose loading unpickles: that happens only here and in the scene export / embedding
+subprocesses, never in the running app.
 """
 from __future__ import annotations
 
 import argparse
+import json
 import shutil
+import subprocess
 import sys
+import tempfile
+import time
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -202,11 +212,138 @@ def get_yolo(name: str, imgsz: int):
         model.export(format="openvino", half=True, imgsz=imgsz)
 
 
+def _run_module(module: str, args: list[str], timeout: float = 3600.0) -> tuple[int, str]:
+    """`python -m <module> <args>` from the repo root, its output streamed through. (exit code, output tail)"""
+    cmd = [sys.executable, "-m", module, *args]
+    try:
+        r = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, timeout=timeout,
+                           encoding="utf-8", errors="replace")
+    except subprocess.TimeoutExpired:
+        return 1, f"{module} timed out after {timeout:.0f} s"
+    except OSError as e:
+        return 1, str(e)
+    out = (r.stdout or "") + (r.stderr or "")
+    for line in out.splitlines():
+        if line.startswith(("[ok]", "[warn]", "[error]", "  ")) or "uv pip install" in line:
+            print("  " + line.strip())
+    return r.returncode, out[-600:]
+
+
+def _ensure_clip() -> bool:
+    """The text model needs the `clip` package (§19.1); installed with uv (or pip) when missing."""
+    try:
+        import clip  # noqa: F401
+        return True
+    except ImportError:
+        pass
+    from faceengine.scene.export import CLIP_CMD, install_clip
+    if install_clip():
+        print("  [ok] clip installed")
+        return True
+    print(f"  [warn] clip is not installed; custom words need it: {CLIP_CMD}")
+    return False
+
+
+def _precompute_catalog(cfg, model: str) -> None:
+    """Text embeddings of the whole built-in catalog, so toggling a built-in never needs the text model at
+    runtime (§19.1). Cached per term in models/_cache/yoloe/pe (only missing terms are encoded)."""
+    from faceengine.scene.types import _unique, required_names, scene_vocab_list
+    try:
+        from faceengine.scene.vocab import PE_DIR
+    except Exception as e:  # the editable vocabulary is optional
+        print(f"  [warn] vocabulary module unavailable ({e}); catalog embeddings skipped")
+        return
+    terms = _unique(scene_vocab_list(cfg) + required_names(cfg))
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as f:
+        json.dump(terms, f)
+        tf = f.name
+    try:
+        code, tail = _run_module("faceengine.scene.embed", ["text", "--model", model, "--terms-file", tf, "--out",
+                                                             str(PE_DIR), "--device", str(cfg.vocab_embed_device)])
+    finally:
+        Path(tf).unlink(missing_ok=True)
+    if code == 0:
+        print(f"  [ok] text embeddings for {len(terms)} catalog entries")
+    else:
+        last = tail.strip().splitlines()[-1] if tail.strip() else ""
+        print(f"  [warn] catalog embeddings failed (exit {code}): {last}")
+
+
+def _build_runtime_vocab(cfg, size: tuple[int, int], build_trt: bool) -> bool | None:
+    """Export the vocabulary the app will actually run (VocabStore.active(), data/vocab/vocab.json or its
+    defaults) under its active_hash() stem, with the TensorRT engine. None if the editable vocabulary is
+    unavailable, else success."""
+    try:
+        from faceengine.scene.rebuild import VocabRebuilder
+        from faceengine.scene.vocab import VocabStore
+    except Exception as e:
+        print(f"  [warn] vocabulary modules unavailable ({e}); exporting the default list only")
+        return None
+    from faceengine.scene.detector import onnx_stem, trt_engine_path
+    store = VocabStore(cfg)                  # reads data/vocab/vocab.json (or the defaults); writes nothing
+    rb = VocabRebuilder(cfg, store, size=size)
+    if build_trt:                            # an engine already built for this exact list is kept
+        eng = trt_engine_path(onnx_stem(cfg.scene_model, store.active_hash(), *size), *size)
+        build_trt = eng is None or not eng.exists()
+    rb.request(trt=build_trt)
+    rb.step()
+    st = rb.status()
+    if st["state"] == "ready":
+        print(f"  [ok] active object list: {len(st['names'])} classes (hash {st['hash']})")
+        return True
+    print(f"  [warn] active object list not built ({st['state']}: {st['last_error'] or st['text']})")
+    return False
+
+
+def get_yoloe(model: str, vocab: list[str], size: tuple[int, int], build_trt: bool = True, cfg=None) -> bool:
+    """Open-vocabulary scene detector (YOLOE-26 seg, docs/EXTENSIONS_SPEC.md §10.2, §19).
+
+    1. clip for the text model (installed with uv when missing);
+    2. text embeddings of the whole built-in catalog (so toggling a built-in needs no text model at runtime);
+    3. ONNX + sidecar of the default vocabulary `vocab` (the detector's fallback while a rebuild runs);
+    4. the app's active vocabulary (VocabStore) under its own stem, with the TensorRT engine.
+    Each step runs in a subprocess; a failure is reported, never fatal."""
+    from faceengine.config import Config
+    cfg = cfg or Config()
+    w, h = size
+    t0 = time.perf_counter()
+    try:
+        has_clip = _ensure_clip()
+        if has_clip:
+            _precompute_catalog(cfg, model)
+        runtime = _build_runtime_vocab(cfg, size, build_trt) if has_clip else None
+        from faceengine.scene.detector import onnx_path, onnx_stem, sidecar_path, trt_engine_path
+        from faceengine.scene.types import vocab_hash
+        stem = onnx_stem(model, vocab_hash(vocab), w, h)
+        want_trt = build_trt and runtime is None
+        eng = trt_engine_path(stem, w, h)
+        if onnx_path(stem).exists() and sidecar_path(onnx_path(stem)).exists() and \
+                (not want_trt or (eng is not None and eng.exists())):
+            code = 0
+            print(f"  [ok] {stem}.onnx (cached)")
+        else:
+            code, _ = _run_module("faceengine.scene.export",
+                                  ["--model", model, "--vocab", ",".join(vocab), "--size", f"{w}x{h}",
+                                   "--allow-install"] + (["--build-trt"] if want_trt else []))
+    except Exception as e:  # the scene detector is optional
+        print(f"[warn] scene detector not built ({type(e).__name__}: {e})")
+        return False
+    if code == 0 and runtime is not False:
+        print(f"[ok] scene detector {model} {w}x{h} ({time.perf_counter() - t0:.0f} s)")
+        return True
+    why = {3: "clip missing", 4: "unexpected model layout"}.get(code, f"exit {code}") if code else "active list failed"
+    print(f"[warn] scene detector not built ({why}); objects/places detection stays off until it is")
+    return False
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--yolo", default="yolo26m-pose", help="yolo26{n,s,m,l,x}-pose")
     ap.add_argument("--imgsz", type=int, default=640)
     ap.add_argument("--skip-yolo", action="store_true")
+    ap.add_argument("--yoloe", default=None, help="scene detector (default: Config().scene_model)")
+    ap.add_argument("--skip-yoloe", action="store_true", help="skip the open-vocabulary scene detector")
+    ap.add_argument("--yoloe-no-trt", action="store_true", help="scene detector: ONNX only (OpenVINO), no TensorRT")
     a = ap.parse_args()
     MODELS.mkdir(exist_ok=True)
     sys.path.insert(0, str(ROOT))
@@ -218,6 +355,15 @@ def main():
     get_quality_models()
     if not a.skip_yolo:
         get_yolo(a.yolo, a.imgsz)
+    if not a.skip_yoloe:
+        from faceengine.config import Config
+        from faceengine.scene.decode import input_size
+        from faceengine.scene.types import default_active_names
+        cfg = Config()
+        if a.yoloe:
+            cfg.scene_model = a.yoloe
+        get_yoloe(cfg.scene_model, default_active_names(cfg),
+                  input_size(cfg.cam_width, cfg.cam_height, cfg.scene_imgsz), build_trt=not a.yoloe_no_trt, cfg=cfg)
     print("All models ready.")
 
 

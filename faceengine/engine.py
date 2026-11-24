@@ -26,6 +26,8 @@ from .clustering import Clusterer
 from .gallery import Gallery
 from .identity import IdentityManager, PersonDet, RecogJob, ReidJob
 from .quality import CaptureContext, Curator, intrusion_fraction, out_of_frame_fraction
+from . import redact
+from .redact import mask_text, mask_url
 
 log = logging.getLogger("faceengine.engine")
 AUDIT_VERSION = 1          # bump when the template quality judge changes -> stored photos are re-audited
@@ -91,6 +93,7 @@ class FrameResult:
     views: list
     timings: dict = field(default_factory=dict)
     src: object = None                # the Camera that produced the frame (results of a previous source are stale)
+    analysed: bool = True             # False: a preview / warm-up publish (views=[] means "not analysed", not "nobody")
 
 
 class StageTimer:
@@ -177,8 +180,11 @@ class Engine:
         # A video file is held on its first frame until that frame has been through the pipeline (detector
         # builds for a new frame shape must not eat the start of it). In the app (stop_at_eof False) a
         # finished file waits on its last frame for a replay instead of ending.
-        cam = Camera(source, *self._mode(), self.cfg.cam_fps, self.cfg.mirror,
-                     hold_at_end=not self.stop_at_eof, warmup=True)
+        cfg = self.cfg
+        redact.DEFAULT_ENV_FILE = cfg.secrets_env         # where Camera looks up ${VAR} values (read at each open)
+        cam = Camera(source,*self._mode(), cfg.cam_fps, cfg.mirror, hold_at_end=not self.stop_at_eof, warmup=True,
+                     open_timeout_ms=cfg.cam_open_timeout_ms, read_timeout_ms=cfg.cam_read_timeout_ms,
+                     reconnect_after_s=cfg.cam_reconnect_after_s, reconnect_max_s=cfg.cam_reconnect_max_s)
         if getattr(self, "camera", None) is not None:     # a switch is a cut: time moves on (see CUT_GAP)
             gap = self.clock() + CUT_GAP - cam.clock()
             if gap > 0:
@@ -203,24 +209,26 @@ class Engine:
             try:
                 cam = self._open_source(source)
             except Exception as e:
-                log.warning("could not open %s: %s", source, e)
+                log.warning("could not open %s: %s", mask_url(source), mask_text(str(e)))
                 if same_device:               # put the previous source back
                     try:
                         self.camera = self._open_source(cfg.source)
                         self.camera.start()
                     except Exception:
-                        log.exception("could not reopen %s", cfg.source)
-                return str(e)
+                        log.exception("could not reopen %s", mask_url(cfg.source))
+                return mask_text(str(e))
             self.camera = cam                 # the detect thread notices and resets tracking between frames
             cam.start()
             old.stop()
             self.ended = False
             cfg.source = source
-        log.info("switched source to %s (%s, %dx%d)", source, cam.name, cam.width, cam.height)
+        log.info("switched source to %s (%s, %dx%d)", mask_url(source), cam.name, cam.width, cam.height)
         return ""
 
     def stop(self):
         self.running = False
+        with self.result_cond:            # wake every latest() / next_result() waiter at once
+            self.result_cond.notify_all()
         self.clusterer.stop()
         self.curator.stop()
         self.camera.stop()
@@ -254,6 +262,14 @@ class Engine:
             self.result_cond.wait_for(lambda: (self.result is not None and self.result.idx > after_idx)
                                       or not self.running, timeout)
             return self.result
+
+    def next_result(self, prev, timeout=0.5) -> FrameResult | None:
+        """The newest result if it is not `prev` (object identity: immune to idx restarting at 0 on a new
+        source, and to a preview and its analysed version sharing an idx). None on timeout / stop."""
+        with self.result_cond:
+            self.result_cond.wait_for(lambda: self.result is not prev or not self.running, timeout)
+            r = self.result
+            return r if r is not prev else None
 
     # ------------------------------------------------------------------ detect thread
     def _faces(self, frame, raw1, persons):
@@ -294,10 +310,18 @@ class Engine:
         while self.running:
             if cam is not self.camera:          # source was switched: start from scratch, between frames
                 last, cam, seg = -1, self.camera, 0
-                self._cut()
-                self.ids.enter_scene(scene_key(cam.source))
-                self.curator.new_camera()
-            got = cam.read(last, timeout=1.0, with_meta=True)
+                try:
+                    self._cut()
+                    self.ids.enter_scene(scene_key(cam.source))
+                    self.curator.new_camera()
+                except Exception:               # must never kill the detect thread (running would stay True)
+                    log.exception("source switch reset failed")
+            try:
+                got = cam.read(last, timeout=1.0, with_meta=True)
+            except Exception:
+                log.exception("camera read failed")
+                time.sleep(0.1)
+                continue
             if got is None:
                 if cam.eof and cam is self.camera:
                     self.ended = True
@@ -321,7 +345,7 @@ class Engine:
                 # unknown-people pool). A video's first frame: it is analysed next, which can take minutes
                 # when the detectors are built for a new frame size - meanwhile the picture is the video's,
                 # not the previous source's last frame with its (clickable) people.
-                self._publish_result(FrameResult(frame, idx, ts, [], dict(self.timer.v), cam))
+                self._publish_result(FrameResult(frame, idx, ts, [], dict(self.timer.v), cam, analysed=False))
                 if preview:
                     continue
             try:
