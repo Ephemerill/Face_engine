@@ -22,6 +22,7 @@ from PySide6.QtQuick import QQuickImageProvider
 
 from ..camera import VIDEO_EXTS, is_file, is_local
 from ..config import Config
+from ..redact import has_credentials, mask_text, mask_url, unmask
 
 log = logging.getLogger("faceengine.gui")
 
@@ -171,6 +172,7 @@ class Bridge(QObject):
         self.cfg = cfg
         self.engine = None
         self.gallery = None
+        self.services = None                     # service.runtime.Services (events, places, scene, web), or None
         self._status, self._error = "loading", ""
         self._sink: QVideoSink | None = None
         self._vp = (1280, 720)
@@ -221,18 +223,33 @@ class Bridge(QObject):
                 eng = Engine(self.cfg)
                 eng.stop_at_eof = False
                 eng.start()
+                self._attach_services(eng)
                 self.engine, self.gallery = eng, eng.gallery
                 self._status = "running"
             except Exception as e:  # surfaced in the UI
                 log.exception("engine failed to start")
-                self._error = str(e).splitlines()[0][:300]
+                self._error = mask_text(str(e).splitlines()[0])[:300]
                 self._status = "error"
         threading.Thread(target=run, daemon=True, name="boot").start()
+
+    def _attach_services(self, eng):
+        """Event services (bus, places, scene, health, web viewer): optional, the app works without them."""
+        try:
+            from ..service.runtime import attach_services
+            self.services = attach_services(eng, self.cfg, mode="gui")
+        except Exception:
+            self.services = None
+            log.exception("event services failed to start; the app works without them")
 
     @Slot()
     def shutdown(self):
         self.timer.stop()
         self.slow.stop()
+        if self.services:
+            try:
+                self.services.stop()
+            except Exception:
+                log.exception("stopping the event services failed")
         if self.engine:
             self.engine.stop()
 
@@ -291,6 +308,12 @@ class Bridge(QObject):
     def setCamera(self, source):
         """Switch to a local camera index or a stream URL (opening can take a moment: done off the UI thread)."""
         source = source.strip()
+        if "***" in source:                 # the masked prefill resubmitted: the real URL it stands for
+            real = unmask(source, (self.cfg.source, self._live_source))
+            if real is None:
+                self.toast.emit("Type the stream password again (or use ${CAM_PASS} in the URL)", "info")
+                return
+            source = real
         if not self.engine or not source or self._switching:
             return
         self._switching = True
@@ -313,7 +336,8 @@ class Bridge(QObject):
             if not err and is_local(source.partition("|")[0]):     # (long-range applies to local cameras only)
                 self.setCamera(self.cfg.source)
         if err:
-            self.toast.emit(f"Couldn't open that {'video' if is_file(source) else 'source'}: {err[:80]}", "info")
+            self.toast.emit(f"Couldn't open that {'video' if is_file(source) else 'source'}: {mask_text(err)[:80]}",
+                            "info")
         elif is_file(source):
             if self._guide.get("active"):
                 self.cancelGuide()          # guided setup is for the person in front of the camera
@@ -321,7 +345,12 @@ class Bridge(QObject):
             self._last_idx = -1
         else:
             if not returning:               # back from a video: nothing was chosen (keeps a CLI-only source unsaved)
-                self.cfg.save_setting("source", source)
+                if not has_credentials(source):
+                    self.cfg.save_setting("source", source)
+                else:                       # never written to settings.json with a literal password
+                    self.cfg.source = source
+                    self.toast.emit("Stream password not saved: use ${CAM_USER}/${CAM_PASS} placeholders to keep it",
+                                    "info")
             self._live_source = source
             self.toast.emit(f"Now using {self.engine.camera.name}", "success")
             self._last_idx = -1
@@ -565,9 +594,14 @@ class Bridge(QObject):
     @Property("QVariantMap", notify=settingsChanged)
     def settings(self):
         c = self.cfg
-        return dict(source=c.source, mirror=c.mirror, learn_known=c.learn_known, group_unknowns=c.group_unknowns,
-                    use_reid=c.use_reid, strictness=c.strictness, show_faces=c.show_faces,
-                    show_unknown=c.show_unknown, long_range=c.long_range)
+        return dict(source=mask_url(c.source), mirror=c.mirror, learn_known=c.learn_known,
+                    group_unknowns=c.group_unknowns, use_reid=c.use_reid, strictness=c.strictness,
+                    show_faces=c.show_faces, show_unknown=c.show_unknown, long_range=c.long_range,
+                    show_zones=bool(getattr(c, "show_zones", True)), show_objects=bool(getattr(c, "show_objects", True)),
+                    http_enable=bool(getattr(c, "http_enable", False)),
+                    scene_enable=bool(getattr(c, "scene_enable", True)),
+                    events_enable=bool(getattr(c, "events_enable", True)),
+                    notify_dry_run=bool(getattr(c, "notify_dry_run", True)))
 
     # ------------------------------------------------------------------ video
     @Slot(QObject)
@@ -891,6 +925,15 @@ class Bridge(QObject):
                 self._reopen_pending = True           # applied when the switch in progress has finished
             else:
                 self.setCamera(self.cfg.source)       # reopen the camera in the other mode
+        if self.services:
+            try:
+                live = self.services.on_setting(key, value)
+            except Exception:
+                log.exception("services could not apply %s", key)
+                live = False
+            if key == "http_enable" and bool(value) and not live:
+                err = (getattr(self.services, "errors", None) or {}).get("http", "")
+                self.toast.emit(f"Web viewer couldn't start{': ' + mask_text(err)[:80] if err else ''}", "info")
         self.settingsChanged.emit()
 
     def _apply_strictness(self):

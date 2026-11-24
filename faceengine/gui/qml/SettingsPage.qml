@@ -178,6 +178,80 @@ Item {
             }
 
             SettingsGroup {
+                title: "Events & service"
+                SettingRow {
+                    icon: "bell"; label: "Event log"
+                    detail: "Records who comes and goes, doors, places and activities (Events page, data/events). Takes effect after restart."
+                    MacSwitch { checked: page.s.events_enable === true; onToggled: (v) => backend.setSetting("events_enable", v) }
+                }
+                SettingRow {
+                    icon: "cube"; label: "Object detector"
+                    detail: {
+                        var sc = svc.state.scene || {}
+                        var t = sc.state === "ok" ? "Running" : sc.state === "off" ? "Off" : (sc.state || "Off")
+                        return t + (sc.deviceLabel ? " · " + sc.deviceLabel : "") + (sc.hz ? " · " + sc.hz.toFixed(1) + " Hz" : "")
+                               + ". Finds doors, furniture and the things on the Objects page."
+                    }
+                    MacSwitch { checked: page.s.scene_enable === true; onToggled: (v) => backend.setSetting("scene_enable", v) }
+                }
+                SettingRow {
+                    icon: "door"; label: "Show places on Live"
+                    MacSwitch { checked: page.s.show_zones === true; onToggled: (v) => backend.setSetting("show_zones", v) }
+                }
+                SettingRow {
+                    icon: "cube"; label: "Show objects on Live"
+                    MacSwitch { checked: page.s.show_objects === true; onToggled: (v) => backend.setSetting("show_objects", v) }
+                }
+                SettingRow {
+                    icon: "live"; label: "Web viewer"
+                    detail: svc.state.webUrl ? "Open " + svc.state.webUrl + " in a browser on this computer."
+                                              : "The camera and the event feed in a browser on this computer."
+                    Row {
+                        spacing: 8
+                        MacButton {
+                            visible: (svc.state.webUrl || "") !== ""
+                            small: true; text: "Open"
+                            anchors.verticalCenter: parent.verticalCenter
+                            onClicked: Qt.openUrlExternally(svc.state.webUrl)
+                        }
+                        MacSwitch { checked: page.s.http_enable === true; anchors.verticalCenter: parent.verticalCenter
+                                    onToggled: (v) => backend.setSetting("http_enable", v) }
+                    }
+                }
+                SettingRow {
+                    icon: "bell"; label: "Notifications dry-run"
+                    detail: "Rules write what they would send to the log instead of sending it."
+                    MacSwitch { checked: page.s.notify_dry_run === true; onToggled: (v) => backend.setSetting("notify_dry_run", v) }
+                }
+                SettingRow {
+                    icon: "film"; label: "Event files"
+                    detail: "One file per day, kept for a few weeks."
+                    MacButton { text: "Open events folder"; onClicked: Qt.openUrlExternally(svc.eventsFolder()) }
+                }
+            }
+
+            SettingsGroup {
+                title: "Activities"
+                visible: svc.plugins.length > 0
+                Repeater {
+                    model: svc.plugins
+                    delegate: SettingRow {
+                        icon: "walk"
+                        label: modelData.title
+                        detail: {
+                            var d = modelData.pending ? "Takes effect after restart"
+                                  : modelData.state === "disabled" ? "Stopped after errors" + (modelData.reason ? ": " + modelData.reason : "")
+                                  : modelData.state === "inactive" ? "Waiting: " + (modelData.reason || "needs an object it can't see")
+                                  : modelData.state === "decimated" ? "Running less often (busy)"
+                                  : modelData.enabled ? "On" : "Off"
+                            return d + (modelData.builtin ? "" : " · plugin")
+                        }
+                        MacSwitch { checked: modelData.enabled; onToggled: (v) => svc.setPluginEnabled(modelData.name, v) }
+                    }
+                }
+            }
+
+            SettingsGroup {
                 title: "Hardware"
                 Repeater {
                     model: [
@@ -187,7 +261,8 @@ Item {
                         { n: "Face recognition (fused)", m: "ArcFace R100", k: "arcface", v: page.st.recog },
                         { n: "Body re-identification", m: "OSNet-AIN", k: "reid", v: page.st.reid },
                         { n: "Photo quality + occlusion", m: "eDifFIQA(L) · OFIQ occlusion", k: "quality", v: page.st.curatorMs },
-                        { n: "Face parts (eyes)", m: "BiSeNet face parser", k: "parser", v: page.st.curatorMs }
+                        { n: "Face parts (eyes)", m: "BiSeNet face parser", k: "parser", v: page.st.curatorMs },
+                        { n: "Objects, doors + furniture", m: "YOLOE open vocabulary", k: "scene", v: 0 }
                     ]
                     delegate: SettingRow {
                         icon: "chip"

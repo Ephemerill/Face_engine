@@ -44,7 +44,10 @@ Rectangle {
             model: [
                 { t: "Live", i: "live", badge: 0 },
                 { t: "People", i: "people", badge: sb.st.named || 0 },
-                { t: "Unknown", i: "unknown", badge: (sb.st.unnamed || 0) + backend.suggestions.count }
+                { t: "Unknown", i: "unknown", badge: (sb.st.unnamed || 0) + backend.suggestions.count },
+                { t: "Events", i: "bell", badge: 0 },
+                { t: "Places", i: "door", badge: svc.proposals.count },
+                { t: "Objects", i: "cube", badge: 0 }
             ]
             delegate: SidebarItem {
                 width: nav.width
@@ -69,8 +72,8 @@ Rectangle {
             width: parent.width
             text: "Settings"
             icon: "settings"
-            selected: sb.current === 3
-            onClicked: sb.select(3)
+            selected: sb.current === 99
+            onClicked: sb.select(99)
         }
         // engine status card
         Rectangle {

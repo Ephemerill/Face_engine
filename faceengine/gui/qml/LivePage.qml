@@ -12,6 +12,7 @@ Item {
     signal openPerson(int ident)
     signal importVideo()
     signal showUnknown()
+    signal trackObject()
     readonly property var st: backend.stats
     readonly property var vid: backend.video
     readonly property bool isVideo: vid.active === true
@@ -30,6 +31,12 @@ Item {
             icon: "camera"
             text: "Back to camera"
             onClicked: backend.backToCamera()
+        }
+        MacButton {
+            visible: !page.isVideo
+            icon: "target"
+            text: "Track object…"
+            onClicked: page.trackObject()
         }
         MacButton {
             icon: "film"
@@ -103,6 +110,8 @@ Item {
                 y: vo.contentRect.y
                 width: vo.contentRect.width
                 height: vo.contentRect.height
+                ZoneOverlay { anchors.fill: parent; model: svc.places; visible: backend.settings.show_zones === true }
+                ObjectOverlay { anchors.fill: parent; model: svc.sceneObjects; visible: backend.settings.show_objects === true }
                 Repeater {
                     id: boxes
                     model: backend.live

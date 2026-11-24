@@ -75,20 +75,30 @@ def main(argv=None):
     app.setFont(font)
 
     from faceengine.gui.bridge import Bridge, FaceImages
+    from faceengine.gui.services_bridge import PlacesImages, ServicesBridge, VocabImages
     bridge = Bridge(cfg)
     engine = QQmlApplicationEngine()
     qlog = logging.getLogger("faceengine.qml")
     engine.warnings.connect(lambda ws: [qlog.warning(w.toString()) for w in ws])
     engine.addImageProvider("faces", FaceImages(bridge))
     engine.rootContext().setContextProperty("backend", bridge)
+    svc = ServicesBridge(bridge)          # events / places / objects; empty until the services are up
+    engine.rootContext().setContextProperty("svc", svc)
+    engine.addImageProvider("places", PlacesImages(svc))
+    engine.addImageProvider("vocab", VocabImages(svc))
     if os.environ.get("FACEENGINE_SHOTS"):
         # dev screenshots: render off-screen and never take focus, so it doesn't disturb whoever is working
-        engine.setInitialProperties({"x": -6000, "y": 60})
+        props = {"x": -6000, "y": 60}
+        w, _, h = os.environ.get("FACEENGINE_SHOTS_SIZE", "").partition("x")   # e.g. "1203x707" (1280x752 x 0.94)
+        if w.isdigit() and h.isdigit():
+            props.update(width=int(w), height=int(h))
+        engine.setInitialProperties(props)
     engine.load(str(HERE / "qml" / "Main.qml"))
     if not engine.rootObjects():
         logging.getLogger("faceengine").error("QML failed to load")
         return 1
     bridge.boot()
+    app.aboutToQuit.connect(svc.shutdown)
     app.aboutToQuit.connect(bridge.shutdown)
 
     shots = os.environ.get("FACEENGINE_SHOTS")   # dev aid: "<dir>;<wait s>" -> screenshot every page, quit
@@ -97,7 +107,7 @@ def main(argv=None):
         out, _, wait = shots.partition(";")
         win = engine.rootObjects()[0]
         win.setFlag(Qt.WindowType.WindowDoesNotAcceptFocus, True)
-        seq = [0, 1, 2, 3, 0]
+        seq = [0, 1, 2, 3, 4, 5, 99, 0]
         guide_for = os.environ.get("FACEENGINE_SHOTS_GUIDE")   # identity id: also capture the guided-setup panel
 
         def step(i=0):
