@@ -1,0 +1,225 @@
+"""Download, convert and compile every model the engine needs.
+
+    python setup_models.py               # everything (default YOLO: yolo26m-pose)
+    python setup_models.py --yolo yolo26l-pose
+
+Produces in ./models:
+    yolo26*-pose.engine         person detector + 17 keypoints (TensorRT FP16, RTX GPU)
+    scrfd_10g.onnx              face detector w/ 5 landmarks (InsightFace SCRFD-10GF)
+    adaface_ir101_wf12m.onnx    face recogniser #1 (AdaFace IR-101, WebFace12M)
+    arcface_r100_glint360k.onnx face recogniser #2 (ArcFace R100, Glint360K)  [score fusion]
+    osnet_ain_x1_0.onnx         person re-identification (OSNet-AIN, MSMT17+Duke+CUHK03)
+
+Downloads are only parsed with safe loaders (weights_only=True / ONNX protobuf).
+"""
+from __future__ import annotations
+
+import argparse
+import shutil
+import sys
+import urllib.request
+import zipfile
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent
+MODELS = ROOT / "models"
+DL = MODELS / "_dl"
+
+
+def _download(url: str, dst: Path):
+    if dst.exists():
+        return dst
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    print(f"  downloading {url}")
+    tmp = dst.with_suffix(dst.suffix + ".part")
+    urllib.request.urlretrieve(url, tmp)
+    tmp.replace(dst)
+    return dst
+
+
+def _hf(repo: str, filename: str, sub: str) -> Path:
+    from huggingface_hub import hf_hub_download
+    return Path(hf_hub_download(repo, filename, local_dir=str(DL / sub)))
+
+
+def get_insightface():
+    z = _download("https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip", DL / "buffalo_l.zip")
+    out = DL / "buffalo_l"
+    if not (out / "det_10g.onnx").exists():
+        with zipfile.ZipFile(z) as f:
+            f.extractall(out)
+    dst = MODELS / "scrfd_10g.onnx"
+    if not dst.exists():
+        shutil.copy(out / "det_10g.onnx", dst)
+    print(f"[ok] {dst.name}")
+
+
+def get_glint():
+    dst = MODELS / "arcface_r100_glint360k.onnx"
+    if not dst.exists():
+        p = _hf("immich-app/antelopev2", "recognition/model.onnx", "antelopev2")
+        shutil.copy(p, dst)
+    print(f"[ok] {dst.name}")
+
+
+def _export(model, dummy, dst: Path, in_name: str, out_name: str):
+    import torch
+    torch.onnx.export(model, dummy, str(dst), input_names=[in_name], output_names=[out_name],
+                      dynamic_axes={in_name: {0: "batch"}, out_name: {0: "batch"}},
+                      opset_version=17, dynamo=False)
+
+
+def _verify(model, dummy, dst: Path, tol=1e-3):
+    import onnxruntime as ort
+    import torch
+    with torch.no_grad():
+        ref = model(dummy).numpy()
+    sess = ort.InferenceSession(str(dst), providers=["CPUExecutionProvider"])
+    got = sess.run(None, {sess.get_inputs()[0].name: dummy.numpy()})[0]
+    cos = (ref * got).sum(1) / (np.linalg.norm(ref, axis=1) * np.linalg.norm(got, axis=1))
+    print(f"  verify {dst.name}: min cosine(torch, onnx) = {cos.min():.6f}")
+    assert cos.min() > 1 - tol, "ONNX export mismatch"
+
+
+def get_adaface():
+    dst = MODELS / "adaface_ir101_wf12m.onnx"
+    if not dst.exists():
+        import torch
+        from faceengine.archs.iresnet import load_adaface_ir101
+        p = _hf("minchul/cvlface_adaface_ir101_webface12m", "pretrained_model/model.pt", "adaface")
+        model = load_adaface_ir101(str(p))
+        dummy = torch.randn(2, 3, 112, 112)
+        _export(model, dummy, dst, "input", "embedding")
+        _verify(model, dummy, dst)
+    print(f"[ok] {dst.name}")
+
+
+def get_osnet():
+    dst = MODELS / "osnet_ain_x1_0.onnx"
+    if not dst.exists():
+        import torch
+        from faceengine.archs.osnet import load_osnet_ain_x1_0
+        p = _hf("LibreYOLO/LibreReID-osnet", "osnet_ain_x1_0.pt", "osnet")
+        model = load_osnet_ain_x1_0(str(p))
+        dummy = torch.randn(2, 3, 256, 128)
+        _export(model, dummy, dst, "input", "feature")
+        _verify(model, dummy, dst)
+    print(f"[ok] {dst.name}")
+
+
+def _sha256(path: Path) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _fetch(url: str, dst: Path, sha256: str) -> Path:
+    """Download to models/_dl and check the hash recorded when the file was vetted."""
+    _download(url, dst)
+    got = _sha256(dst)
+    if got != sha256:
+        dst.unlink()
+        raise RuntimeError(f"{dst.name}: hash mismatch (got {got[:16]}..., expected {sha256[:16]}...)")
+    return dst
+
+
+def get_scrfd_34g():
+    """SCRFD-34GF with landmarks (WIDER FACE val at 960: 94.9 / 94.4 / 89.9 on our harness)."""
+    dst = MODELS / "scrfd_34g.onnx"
+    if not dst.exists():
+        p = _fetch("https://huggingface.co/immich-app/scrfd_34g_gnkps/resolve/main/detection/model.onnx",
+                   DL / "scrfd_34g" / "model.onnx", "aa19f0e7f4d120d4cf990086639ab74a0136adceaebd232e0dc4745e0cfd4257")
+        shutil.copy(p, dst)       # fixed 640x640 export; per-size copies are made on demand (backends.specialize_onnx)
+    print(f"[ok] {dst.name}")
+
+
+def get_quality_models():
+    """Template-quality models: eDifFIQA(L) utility, OFIQ occlusion segmentation, BiSeNet face parser."""
+    dst = MODELS / "ediffiqa_L.onnx"
+    if not dst.exists():
+        import torch
+        from faceengine.archs.insight_iresnet import load_ediffiqa
+        p = _fetch("https://huggingface.co/LSIbabnikz/eDifFIQA_L/resolve/main/pytorch_model.bin",
+                   DL / "fiqa" / "ediffiqa_L.bin", "c288595028e9007eaad58b104938dce1fd4b95eefd567b571e0281a73e356063")
+        model = load_ediffiqa(str(p))          # weights_only load into our own IResNet-100 implementation
+        dummy = torch.randn(2, 3, 112, 112)
+        _export(model, dummy, dst, "input", "quality")
+        print(f"  exported {dst.name}")
+    print(f"[ok] {dst.name}")
+
+    dst = MODELS / "ofiq_occlusion.onnx"
+    if not dst.exists():
+        # one member of the ISO/IEC 29794-5 reference implementation's model bundle (422 MB zip)
+        z = _download("https://standards.iso.org/iso-iec/29794/-5/ed-1/en/OFIQ-MODELS.zip", DL / "OFIQ-MODELS.zip")
+        member = "models/face_occlusion_segmentation/face_occlusion_segmentation_ort.onnx"
+        with zipfile.ZipFile(z) as f, open(dst, "wb") as out:
+            shutil.copyfileobj(f.open(member), out)
+        if _sha256(dst) != "e847464bd8c0c596e8921c18d303fc6bf0ddb4a127ba4d1213c19701ed8790d0":
+            dst.unlink()
+            raise RuntimeError("ofiq_occlusion.onnx: hash mismatch")
+    print(f"[ok] {dst.name}")
+
+    dst = MODELS / "faceparse_r18.onnx"
+    if not dst.exists():
+        p = _fetch("https://github.com/yakhyo/face-parsing/releases/download/v0.0.2/resnet18.onnx",
+                   DL / "faceparse" / "resnet18.onnx", "0d9bd318e46987c3bdbfacae9e2c0f461cae1c6ac6ea6d43bbe541a91727e33f")
+        shutil.copy(p, dst)
+    print(f"[ok] {dst.name}")
+
+
+def get_yolo(name: str, imgsz: int):
+    """YOLO26-pose as a TensorRT FP16 engine using its NMS-free end-to-end head.
+
+    `nms=False` is what selects that head in this Ultralytics version; the default export silently falls
+    back to the one-to-many head + classical NMS, which merges overlapping people (e.g. a hug).
+    The engine is named <name>-e2e.engine so an older non-end-to-end export is never picked up by mistake.
+    """
+    engine = MODELS / f"{name}-e2e.engine"
+    if engine.exists():
+        print(f"[ok] {engine.name}")
+        return
+    from ultralytics import YOLO
+    pt = MODELS / f"{name}.pt"
+    if not pt.exists():
+        m = YOLO(f"{name}.pt")  # ultralytics downloads into CWD
+        src = Path(m.ckpt_path if hasattr(m, "ckpt_path") and m.ckpt_path else f"{name}.pt")
+        if src.resolve() != pt.resolve():
+            shutil.move(str(src), pt)
+    e2e_pt = MODELS / f"{name}-e2e.pt"
+    if not e2e_pt.exists():
+        shutil.copy(pt, e2e_pt)
+    model = YOLO(str(e2e_pt))
+    try:
+        out = model.export(format="engine", half=True, imgsz=imgsz, device=0, workspace=2, simplify=True, nms=False)
+        print(f"[ok] {Path(out).name} (TensorRT FP16, end-to-end)")
+    except Exception as e:  # keep going: the runtime falls back to OpenVINO / PyTorch
+        print(f"[warn] TensorRT export failed ({e}); exporting OpenVINO instead")
+        model.export(format="openvino", half=True, imgsz=imgsz)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--yolo", default="yolo26m-pose", help="yolo26{n,s,m,l,x}-pose")
+    ap.add_argument("--imgsz", type=int, default=640)
+    ap.add_argument("--skip-yolo", action="store_true")
+    a = ap.parse_args()
+    MODELS.mkdir(exist_ok=True)
+    sys.path.insert(0, str(ROOT))
+    get_insightface()
+    get_glint()
+    get_adaface()
+    get_osnet()
+    get_scrfd_34g()
+    get_quality_models()
+    if not a.skip_yolo:
+        get_yolo(a.yolo, a.imgsz)
+    print("All models ready.")
+
+
+if __name__ == "__main__":
+    main()

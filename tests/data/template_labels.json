@@ -1,0 +1,20 @@
+{
+  "_doc": "Hand labels of real stored template chips (data/faces.db, 2026-11-23). good=usable template; otherwise the failure class. Used by tools/eval_quality.py to measure quality signals.",
+  "labels": {
+    "5": "good", "9": "good", "10": "good", "13": "good", "14": "good", "15": "good", "16": "good",
+    "19": "eyes", "21": "good", "23": "good", "24": "truncated", "27": "eyes", "28": "good", "32": "good",
+    "36": "good", "37": "good", "39": "blur", "44": "truncated", "45": "truncated", "56": "truncated",
+    "60": "truncated", "73": "occluded", "76": "eyes", "77": "good", "80": "truncated", "106": "good",
+    "108": "good", "112": "eyes", "117": "good", "152": "occluded", "157": "good", "164": "occluded",
+    "173": "eyes", "180": "good", "186": "good", "189": "blur", "202": "occluded", "204": "eyes",
+    "209": "occluded", "210": "good",
+    "138": "blur", "139": "truncated", "145": "eyes", "147": "good", "151": "good", "156": "good",
+    "159": "good", "161": "good", "163": "good", "166": "occluded", "169": "good", "170": "crowded",
+    "172": "crowded", "175": "occluded", "177": "good", "183": "good", "191": "occluded",
+    "192": "occluded", "195": "occluded", "196": "occluded", "197": "occluded", "200": "occluded",
+    "206": "occluded", "208": "blur",
+    "111": "good", "113": "good", "114": "good", "115": "good", "118": "good", "119": "good",
+    "121": "good", "122": "good", "123": "good", "124": "occluded", "125": "occluded", "126": "good",
+    "127": "good", "128": "good", "129": "good", "130": "crowded", "131": "good", "132": "good"
+  }
+}

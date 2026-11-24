@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Personal data: face database (biometrics), settings (may hold camera credentials), logs, benchmarks
+/data/
+secrets*.json
+secrets*.yaml
+.env
+
+# Models: downloaded / exported by setup_models.py, TensorRT engines built on first use
+models/*.onnx
+models/*.engine
+models/*.pt
+models/*.xml
+models/*.bin
+models/_cache/
+models/_dl/
+
+# Build output (rebuild with launcher/build.bat)
+FaceEngine.exe
+*.exe
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

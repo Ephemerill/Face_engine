@@ -1,0 +1,451 @@
+"""Threaded pipeline.
+
+ camera thread ──► detect thread ─────────────────────────────► latest FrameResult ──► UI (main thread)
+                    │ YOLO26-pose + BoT-SORT (RTX, TensorRT)  ┐
+                    │ SCRFD face det (RTX, TensorRT)          ┘ run concurrently on separate CUDA streams
+                    │ align + quality (CPU), associate, identity update
+                    ├──► recognition thread: AdaFace (RTX) ∥ ArcFace (NPU)  ──► IdentityManager
+                    └──► re-id thread:       OSNet-AIN (Intel iGPU)         ──► IdentityManager
+"""
+from __future__ import annotations
+
+import logging
+import queue
+import threading
+import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from .camera import CUT_GAP, Camera, scene_key
+from .config import MODELS, Config
+from .faces import BodyReID, FaceEmbedder, FaceFinder, align, assess_quality
+from .clustering import Clusterer
+from .gallery import Gallery
+from .identity import IdentityManager, PersonDet, RecogJob, ReidJob
+from .quality import CaptureContext, Curator, intrusion_fraction, out_of_frame_fraction
+
+log = logging.getLogger("faceengine.engine")
+AUDIT_VERSION = 1          # bump when the template quality judge changes -> stored photos are re-audited
+
+
+def PersonTracker(cfg: Config, frame_w: int | None = None, frame_h: int | None = None):
+    """The person detector + tracker: the direct TensorRT path when it is available, else Ultralytics'."""
+    if cfg.yolo_native:
+        try:
+            from .persons import NativePersonTracker
+            return NativePersonTracker(cfg, frame_w, frame_h)
+        except Exception as e:
+            log.warning("direct YOLO path unavailable (%s); using the Ultralytics runtime", str(e).splitlines()[0][:200])
+    return UltralyticsPersonTracker(cfg)
+
+
+class UltralyticsPersonTracker:
+    building = False
+
+    def __init__(self, cfg: Config):
+        from ultralytics import YOLO
+        self.cfg = cfg
+        # prefer the end-to-end (NMS-free) export: classical NMS merges overlapping people
+        cands = [MODELS / f"{cfg.yolo_model}-e2e.engine", MODELS / f"{cfg.yolo_model}.engine",
+                 MODELS / f"{cfg.yolo_model}.pt"]
+        path = next((p for p in cands if p.exists()), f"{cfg.yolo_model}.pt")
+        self.model = YOLO(str(path), task="pose")
+        self.end2end = str(path).endswith("-e2e.engine") or str(path).endswith(".pt")
+        self.device_name = "trt:0 (ultralytics)" if str(path).endswith(".engine") else "torch"
+        ycfg = MODELS / "_cache" / "tracker.yaml"
+        ycfg.parent.mkdir(parents=True, exist_ok=True)
+        ycfg.write_text(
+            "tracker_type: botsort\n"
+            "track_high_thresh: 0.30\ntrack_low_thresh: 0.10\nnew_track_thresh: 0.40\n"
+            f"track_buffer: {cfg.tracker_buffer}\nmatch_thresh: 0.80\nfuse_score: True\n"
+            f"gmc_method: {cfg.tracker_gmc}\nproximity_thresh: 0.5\nappearance_thresh: 0.8\n"
+            "with_reid: False\nmodel: auto\n")
+        self.tracker_cfg = str(ycfg)
+        self._reset = False
+
+    def reset(self):
+        """Start tracking from scratch on the next frame (new camera / scene)."""
+        self._reset = True
+
+    def __call__(self, frame) -> list[PersonDet]:
+        persist, self._reset = not self._reset, False
+        r = self.model.track(frame, persist=persist, tracker=self.tracker_cfg, conf=self.cfg.person_conf, iou=0.6,
+                             classes=[0], imgsz=self.cfg.yolo_imgsz, verbose=False)[0]
+        if r.boxes is None or r.boxes.id is None or len(r.boxes) == 0:
+            return []
+        boxes = r.boxes.xyxy.cpu().numpy()
+        ids = r.boxes.id.int().cpu().numpy()
+        conf = r.boxes.conf.cpu().numpy()
+        kps = r.keypoints.data.cpu().numpy() if r.keypoints is not None else [None] * len(ids)
+        return [PersonDet(int(i), b.astype(np.float32), float(c), k) for i, b, c, k in zip(ids, boxes, conf, kps)]
+
+
+@dataclass
+class FrameResult:
+    frame: np.ndarray
+    idx: int
+    ts: float
+    views: list
+    timings: dict = field(default_factory=dict)
+    src: object = None                # the Camera that produced the frame (results of a previous source are stale)
+
+
+class StageTimer:
+    def __init__(self):
+        self.v = {}
+
+    def add(self, k, ms):
+        self.v[k] = ms if k not in self.v else 0.9 * self.v[k] + 0.1 * ms
+
+
+class Engine:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.gallery = Gallery(cfg.db_path)
+        self.ids = IdentityManager(cfg, self.gallery)
+        self.clusterer = Clusterer(cfg, self.gallery, self.ids._event,
+                                   on_merge=lambda src, dst: self.ids.identity_removed(src, into=dst))
+        self.timer = StageTimer()
+        self.running = False
+        self.result: FrameResult | None = None
+        self.result_cond = threading.Condition()
+        self.recog_q: queue.Queue = queue.Queue(maxsize=24)
+        self.reid_q: queue.Queue = queue.Queue(maxsize=16)
+        self.fps_det = 0.0
+        self._det_times = deque(maxlen=30)
+        self.audit_state = dict(running=False)
+        self.stop_at_eof = True           # run.py: a finished video file ends the run. The app keeps waiting.
+        self.ended = False                # a file source reached its end
+        self._switch_lock = threading.Lock()
+        self._load_models()
+
+    def _load_models(self):
+        cfg = self.cfg
+        t0 = time.perf_counter()
+        # Load in parallel: TensorRT, OpenVINO NPU and iGPU compiles are independent.
+        with ThreadPoolExecutor(4) as ex:
+            f_person = ex.submit(PersonTracker, cfg, cfg.cam_width, cfg.cam_height)
+            f_det = ex.submit(FaceFinder, cfg, cfg.cam_width, cfg.cam_height)
+            f_emb = ex.submit(FaceEmbedder, cfg)
+            f_reid = ex.submit(BodyReID, cfg) if cfg.use_reid else None
+            self.person = f_person.result()
+            self.facedet = f_det.result()
+            self.embedder = f_emb.result()
+            self.reid = f_reid.result() if f_reid else None
+        self.curator = Curator(cfg, self.gallery)
+        self.ids.curator = self.curator
+        self.clusterer.curator = self.curator
+        self.devices = {
+            "person": self.person.device_name,
+            "face det": self.facedet.device,
+            "adaface": self.embedder.ada.device,
+            "arcface": self.embedder.arc.device if self.embedder.arc else "off",
+            "reid": self.reid.model.device if self.reid else "off",
+            "quality": self.curator.analyzer.devices["fiqa"],
+            "parser": self.curator.analyzer.devices["parser"],
+        }
+        log.info("models ready in %.1fs: %s", time.perf_counter() - t0, self.devices)
+        self.face_pool = ThreadPoolExecutor(1, thread_name_prefix="facedet")
+
+    # ------------------------------------------------------------------ lifecycle
+    def start(self):
+        cfg = self.cfg
+        self.camera = self._open_source(cfg.source)
+        self.ids.clock = self.clock
+        self.ids.enter_scene(scene_key(self.camera.source))
+        self.camera.start()
+        self.running = True
+        self.threads = [threading.Thread(target=self._detect_loop, name="detect", daemon=True),
+                        threading.Thread(target=self._recog_loop, name="recog", daemon=True)]
+        if self.reid:
+            self.threads.append(threading.Thread(target=self._reid_loop, name="reid", daemon=True))
+        for t in self.threads:
+            t.start()
+        self.clusterer.start()
+        self.curator.start()
+        if self.cfg.audit_version < AUDIT_VERSION:
+            threading.Thread(target=self.run_audit, kwargs=dict(first_run=True), daemon=True, name="audit").start()
+
+    def _mode(self) -> tuple[int, int]:
+        """Capture mode to request from a local camera."""
+        return (2560, 1440) if self.cfg.long_range else (self.cfg.cam_width, self.cfg.cam_height)
+
+    def _open_source(self, source: str) -> Camera:
+        # A video file is held on its first frame until that frame has been through the pipeline (detector
+        # builds for a new frame shape must not eat the start of it). In the app (stop_at_eof False) a
+        # finished file waits on its last frame for a replay instead of ending.
+        cam = Camera(source, *self._mode(), self.cfg.cam_fps, self.cfg.mirror,
+                     hold_at_end=not self.stop_at_eof, warmup=True)
+        if getattr(self, "camera", None) is not None:     # a switch is a cut: time moves on (see CUT_GAP)
+            gap = self.clock() + CUT_GAP - cam.clock()
+            if gap > 0:
+                cam.advance(gap)
+        return cam
+
+    def clock(self) -> float:
+        """The current source's time base (frame timestamps): stands still while a video is paused."""
+        cam = getattr(self, "camera", None)
+        return cam.clock() if cam is not None else time.perf_counter()
+
+    def switch_source(self, source: str) -> str:
+        """Switch to another camera / stream / video file while running. Returns '' on success or an error
+        message."""
+        cfg = self.cfg
+        with self._switch_lock:
+            old = self.camera
+            same_device = source.partition("|")[0] == old.source and not old.is_file
+            if same_device:                   # a webcam can only be opened once: release it first
+                old.stop()
+                old.join(timeout=3)
+            try:
+                cam = self._open_source(source)
+            except Exception as e:
+                log.warning("could not open %s: %s", source, e)
+                if same_device:               # put the previous source back
+                    try:
+                        self.camera = self._open_source(cfg.source)
+                        self.camera.start()
+                    except Exception:
+                        log.exception("could not reopen %s", cfg.source)
+                return str(e)
+            self.camera = cam                 # the detect thread notices and resets tracking between frames
+            cam.start()
+            old.stop()
+            self.ended = False
+            cfg.source = source
+        log.info("switched source to %s (%s, %dx%d)", source, cam.name, cam.width, cam.height)
+        return ""
+
+    def stop(self):
+        self.running = False
+        self.clusterer.stop()
+        self.curator.stop()
+        self.camera.stop()
+        for t in self.threads:
+            t.join(timeout=2)
+        self.gallery.flush_stats()
+
+    def run_audit(self, first_run: bool = False) -> dict:
+        """Re-judge every stored template with the current quality checks (background thread)."""
+        if self.audit_state.get("running"):
+            return {}
+        self.audit_state = dict(running=True, done=0, total=0)
+
+        def prog(i, n):
+            self.audit_state.update(done=i, total=n)
+        try:
+            res = self.curator.audit(progress=prog)
+        except Exception:
+            log.exception("audit failed")
+            res = {}
+        self.audit_state = dict(running=False, result=res)
+        if res:
+            log.info("photo audit: checked %d, removed %d %s", res["checked"], res["removed"], res["reasons"])
+            if res["removed"]:
+                self.ids._event(f"Removed {res['removed']} low-quality photos from profiles")
+            self.cfg.save_setting("audit_version", AUDIT_VERSION)
+        return res
+
+    def latest(self, after_idx: int, timeout=0.5) -> FrameResult | None:
+        with self.result_cond:
+            self.result_cond.wait_for(lambda: (self.result is not None and self.result.idx > after_idx)
+                                      or not self.running, timeout)
+            return self.result
+
+    # ------------------------------------------------------------------ detect thread
+    def _faces(self, frame, raw1, persons):
+        """Pass 2 (magnified look at each tracked head), merge with pass 1, then align + assess."""
+        t = time.perf_counter()
+        faces = self.facedet.merge(frame, raw1, self.facedet.pass2(frame, persons, raw1))
+        H, W = frame.shape[:2]
+        out = []
+        for f in faces:
+            w = f.box[2] - f.box[0]
+            if w < self.cfg.min_face_px:
+                continue
+            f.chip, f.M = align(frame, f.kps, return_matrix=True)
+            assess_quality(f)
+            f.ctx = CaptureContext(out_of_frame=out_of_frame_fraction(f.M, W, H))
+            out.append(f)
+        for f in out:   # other faces intruding into this face's crop (needs all detections)
+            others = [o.box for o in faces if o is not f]
+            if others:
+                f.ctx.intrusion = intrusion_fraction(f.M, others)
+        self.timer.add("face zoom", (time.perf_counter() - t) * 1000)
+        return out
+
+    def _pass1(self, frame):
+        t = time.perf_counter()
+        raw = self.facedet.pass1(frame)
+        self.timer.add("face det", (time.perf_counter() - t) * 1000)
+        return raw
+
+    def _cut(self):
+        """The picture jumped (new source, or a seek in a video): every track starts from scratch."""
+        self.person.reset()
+        self.ids.reset_tracks()
+        self.facedet._zoomed.clear()
+
+    def _detect_loop(self):
+        last, cam, seg = -1, self.camera, 0
+        while self.running:
+            if cam is not self.camera:          # source was switched: start from scratch, between frames
+                last, cam, seg = -1, self.camera, 0
+                self._cut()
+                self.ids.enter_scene(scene_key(cam.source))
+                self.curator.new_camera()
+            got = cam.read(last, timeout=1.0, with_meta=True)
+            if got is None:
+                if cam.eof and cam is self.camera:
+                    self.ended = True
+                    if self.stop_at_eof:
+                        self.running = False
+                        with self.result_cond:
+                            self.result_cond.notify_all()
+                        break
+                    time.sleep(0.05)            # the app: wait for a replay / another source
+                continue
+            frame, idx, ts, fseg, preview, media_pos = got
+            last = idx
+            self.ended = False
+            if fseg != seg:                     # sought within the video: a cut, same scene
+                seg = fseg
+                self._cut()
+            if preview or cam.warming:
+                # Show the frame at once, without boxes. Scrubbing a paused video: analyse nothing
+                # (recognition answers after a frame is published, so a lone still would only ever show
+                # "Unknown", and every still would become a one-photo tracklet of the same faces in the
+                # unknown-people pool). A video's first frame: it is analysed next, which can take minutes
+                # when the detectors are built for a new frame size - meanwhile the picture is the video's,
+                # not the previous source's last frame with its (clickable) people.
+                self._publish_result(FrameResult(frame, idx, ts, [], dict(self.timer.v), cam))
+                if preview:
+                    continue
+            try:
+                self._process(frame, idx, ts, cam, media_pos if cam.is_file else None)
+            finally:
+                if cam.warming:                 # first frame is through (models built): start playing
+                    cam.end_warmup()
+
+    def _publish_result(self, res: FrameResult):
+        with self.result_cond:
+            self.result = res
+            self.result_cond.notify_all()
+
+    def _process(self, frame, idx, ts, cam=None, media_pos=None):
+        t0 = time.perf_counter()
+        fut = self.face_pool.submit(self._pass1, frame)      # whole-frame face pass, alongside YOLO
+        try:
+            persons = self.person(frame)
+        except Exception:
+            log.exception("person tracker failed")
+            persons = []
+        t1 = time.perf_counter()
+        self.timer.add("person", (t1 - t0) * 1000)
+        try:
+            try:
+                raw1 = fut.result()
+            except Exception:
+                log.exception("whole-frame face pass failed")
+                raw1 = (np.zeros((0, 4), np.float32), np.zeros(0, np.float32), np.zeros((0, 5, 2), np.float32))
+            faces = self._faces(frame, raw1, persons)
+            if media_pos is not None:           # where in the video (replayed footage is not new evidence)
+                for f in faces:
+                    f.media_pos = media_pos
+            views, rjobs, bjobs = self.ids.update(ts, persons, faces)
+        except Exception:                   # one bad frame must never end the pipeline
+            log.exception("frame %d failed", idx)
+            return
+        for j in rjobs:
+            self._put(self.recog_q, j, self.ids.on_face_dropped)
+        for j in bjobs:
+            self._put(self.reid_q, (j, frame), lambda it: self.ids.on_body_dropped(it[0]))
+        t2 = time.perf_counter()
+        self.timer.add("frame", (t2 - t0) * 1000)
+        self._det_times.append(t2)
+        if len(self._det_times) > 1:
+            self.fps_det = (len(self._det_times) - 1) / (self._det_times[-1] - self._det_times[0])
+        self._publish_result(FrameResult(frame, idx, ts, views, dict(self.timer.v), cam))
+
+    @staticmethod
+    def _put(q: queue.Queue, item, on_drop):
+        while True:
+            try:
+                q.put_nowait(item)
+                return
+            except queue.Full:
+                try:
+                    on_drop(q.get_nowait())   # drop the oldest job; newer evidence is more useful
+                except queue.Empty:
+                    pass
+
+    # ------------------------------------------------------------------ recognition thread
+    def _recog_loop(self):
+        while self.running:
+            try:
+                first = self.recog_q.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            jobs = [first]
+            deadline = time.perf_counter() + 0.004
+            while len(jobs) < 4 and time.perf_counter() < deadline:
+                try:
+                    jobs.append(self.recog_q.get(timeout=0.001))
+                except queue.Empty:
+                    pass
+            now = self.clock()                  # (stands still while a video is paused)
+            fresh = []
+            for j in jobs:
+                if now - j.ts < 1.0 and j.gen == self.ids.gen:
+                    fresh.append(j)
+                else:
+                    self.ids.on_face_dropped(j)
+            if not fresh:
+                continue
+            t = time.perf_counter()
+            try:
+                ada, arc, norm = self.embedder.embed([j.face.chip for j in fresh])
+            except Exception:
+                log.exception("embedding failed")
+                for j in fresh:
+                    self.ids.on_face_dropped(j)
+                continue
+            self.timer.add("recog", (time.perf_counter() - t) * 1000)
+            self.timer.add("recog/face", (time.perf_counter() - t) * 1000 / len(fresh))
+            for i, j in enumerate(fresh):
+                try:
+                    if j.gen != self.ids.gen:      # the source was switched while embedding
+                        self.ids.on_face_dropped(j)
+                    else:
+                        self.ids.on_face(j, ada[i], None if arc is None else arc[i], float(norm[i]))
+                except Exception:
+                    log.exception("recognition result failed")
+
+    # ------------------------------------------------------------------ re-id thread
+    def _reid_loop(self):
+        while self.running:
+            try:
+                job, frame = self.reid_q.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if self.clock() - job.ts > 1.0 or job.gen != self.ids.gen:
+                self.ids.on_body_dropped(job)
+                continue
+            t = time.perf_counter()
+            try:
+                feat = self.reid.embed(frame, [job.box])[0]
+            except Exception:
+                log.exception("re-id failed")
+                self.ids.on_body_dropped(job)
+                continue
+            self.timer.add("reid", (time.perf_counter() - t) * 1000)
+            try:
+                if job.gen != self.ids.gen:
+                    self.ids.on_body_dropped(job)
+                else:
+                    self.ids.on_body(job, feat)
+            except Exception:
+                log.exception("re-id result failed")

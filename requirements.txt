@@ -1,0 +1,17 @@
+# torch/torchvision: install from the CUDA index first (see README)
+ultralytics>=8.4.200
+tensorrt-cu12>=10.0
+nvidia-modelopt
+openvino>=2025.0
+onnx
+onnxruntime-gpu
+onnxslim
+opencv-python
+numpy
+lap
+huggingface_hub
+pyyaml
+pyside6-essentials>=6.9
+pyside6-addons>=6.9
+scipy
+pygrabber; sys_platform == "win32"
