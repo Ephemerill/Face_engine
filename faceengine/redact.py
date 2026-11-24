@@ -26,10 +26,30 @@ _URL_CRED = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)([^\s?#]*@)")
 # A ":<digits>" port followed by '/', whitespace, '?', '#' or the end is not a password (rtsp://h:554/x ... a@b).
 _URL_CRED_WS = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)([^\s/?#@:]+:(?!\d+(?:[/\s?#]|$))[^@\r\n?#]{0,64}?@)")
 # Secret query parameters, matched on name stems: ...user / username, pass*, pwd, ...token, auth* / oauth*,
-# ...key (api_key, access_key), ...secret, cred*, ...sig / signature (authbasic=, passphrase=, credential=, ...).
-_QS_NAME = (r"\w*(?:user(?:name)?|pass\w*|pwd|token|auth\w*|key|secret|cred\w*|sig(?:nature)?)")
+# ...key (api_key, access_key), ...secret, cred*, ...sig / signature (authbasic=, passphrase=, credential=, ...),
+# ...session* / ...sessionid, ...ticket; plus short camera names matched whole (a stem would hit `group=`, `step=`):
+# pw, p, u, usr, uid, login, pin.
+_QS_NAME = (r"(?:\w*(?:user(?:name)?|pass\w*|pwd|token|auth\w*|key|secret|cred\w*|sig(?:nature)?|session\w*|ticket)"
+            r"|pw|p|u|usr|uid|login|pin)")
 _QS_NAME_RE = re.compile(rf"(?i)^{_QS_NAME}$")
 _QS_CRED = re.compile(rf"(?i)([?&;]{_QS_NAME}=)([^&\s#]+)")
+# Notifier secrets in free text (defence in depth: notify.py also scrubs the values it resolved itself):
+#   telegram  .../bot<id>:<token>/...      -> .../bot***/...
+#   webhooks  .../webhooks/<id>/<token>    -> .../webhooks/<id>/***   (Discord, and the same shape elsewhere)
+#   headers   Authorization: Bearer <x>    -> Authorization: Bearer ***   (also Basic / Token / Digest, and a bare
+#             "Bearer <x>" of 8+ token characters)
+_BOT_TOKEN = re.compile(r"(?i)(/bot)(\d{3,}:[A-Za-z0-9_\-]{10,})")
+_WEBHOOK = re.compile(r"(?i)(/webhooks/\d+/)([A-Za-z0-9_\-.]{8,})")
+_AUTH_SCHEME = r"(?:basic|bearer|token|digest)"
+_AUTH_HDR = re.compile(rf"(?i)\b(authorization[\"']?\s*[:=]\s*[\"']?(?:{_AUTH_SCHEME}\s+)?)"
+                       rf"(?!{_AUTH_SCHEME}\b)(?!\*\*\*)([^\s\"',;]{{4,}})")
+_BEARER = re.compile(r"(?i)\b(bearer\s+)(?!\*\*\*)([A-Za-z0-9._~+/\-]{8,}=*)")
+# Bare secret assignments outside a URL query (a command line `--set http_token=x`, `password=x` in an error):
+#   ...token= / password= / passwd= / pwd= / ...secret= / ...api_key= / apikey=, and an `X-Api-Key: x` header.
+_BARE_CRED = re.compile(r"(?i)(?<![\w\-])((?:\w*(?:token|passw(?:or)?d|pwd|secret|api_?key)\s*=|x-api-key[\"']?\s*[:=])"
+                        r"\s*[\"']?)([^\s&#\"',;]+)")
+# `--set <key>=<value>` config overrides whose value is a secret (masked whole) or a source (mask_text).
+_ARG_SECRET_KEY = re.compile(r"(?i)(token|pass|pwd|secret|key|auth|cred|sig)")
 _PLACEHOLDER = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _ONLY_PLACEHOLDERS = re.compile(r"^(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|:)*$")
 MASK = "***"
@@ -60,8 +80,9 @@ def _sub_qs(m: re.Match) -> str:
 
 
 def mask_text(s) -> str:
-    """Mask URL userinfo and secret query values anywhere in free text (exception messages, log lines).
-    Idempotent; `${VAR}` placeholders are kept; None -> ""."""
+    """Mask URL userinfo, secret query values, telegram bot tokens, webhook tokens and Authorization / Bearer
+    credentials anywhere in free text (exception messages, log lines). Idempotent; `${VAR}` placeholders are kept;
+    None -> ""."""
     if s is None:
         return ""
     s = str(s)
@@ -70,7 +91,47 @@ def mask_text(s) -> str:
         s = _URL_CRED_WS.sub(_sub_user, s)
     if "=" in s:
         s = _QS_CRED.sub(_sub_qs, s)
+    low = s.lower()
+    if "=" in s or "api-key" in low:
+        s = _BARE_CRED.sub(_sub_qs, s)
+        low = s.lower()
+    if "/bot" in low:
+        s = _BOT_TOKEN.sub(_sub_qs, s)
+    if "/webhooks/" in low:
+        s = _WEBHOOK.sub(_sub_qs, s)
+    if "authorization" in low:
+        s = _AUTH_HDR.sub(_sub_qs, s)
+    if "bearer" in low:
+        s = _BEARER.sub(_sub_qs, s)
     return s
+
+
+def mask_argv(argv) -> list[str]:
+    """A command line as it may be logged: every argument through mask_text, and the value of a `--set key=value`
+    / `--set=key=value` override masked whole when its key names a secret (http_token, *_key, *pass*, ...)."""
+    out: list[str] = []
+    after_set = False
+    for a in argv or ():
+        a = str(a)
+        if after_set:
+            out.append(_mask_override(a))
+            after_set = False
+            continue
+        if a == "--set":
+            out.append(a)
+            after_set = True
+        elif a.startswith("--set="):
+            out.append("--set=" + _mask_override(a[6:]))
+        else:
+            out.append(mask_text(a))
+    return out
+
+
+def _mask_override(kv: str) -> str:
+    k, eq, v = kv.partition("=")
+    if eq and v and _ARG_SECRET_KEY.search(k) and not _safe_value(v):
+        return f"{k}={MASK}"
+    return mask_text(kv)
 
 
 def mask_url(s) -> str:

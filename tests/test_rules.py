@@ -254,6 +254,36 @@ def test_object_rule_matches_vocab_name_and_near_person():
         env.close()
 
 
+def test_object_for_timer_pairs_on_what_not_nearby_person():
+    env = Env(rules("  - name: left_mug\n    when: {type: object_appeared, what: mug}\n    for: 10m\n"
+                    "    actions: [{message: x}]\n"))
+    try:
+        # gone with nobody near (or someone else near) still ends the episode
+        for gone in ({}, BOB, ALICE):
+            env.handle("object_appeared", what="mug", **ALICE)
+            assert len(env.eng.pending()) == 1
+            env.handle("object_gone", what="mug", **gone)
+            assert env.eng.pending() == [], gone
+        env.handle("object_appeared", what="cup")                       # nobody near at appear
+        env.handle("object_gone", what="cup", **BOB)
+        assert env.eng.pending() == []
+        # the nearby person walking out does not end the object's episode
+        env.handle("object_appeared", what="mug", **ALICE)
+        env.handle("person_left_view", **ALICE)
+        assert len(env.eng.pending()) == 1
+        env.clock.advance(601)
+        env.eng.tick(env.clock())
+        assert env.fired() == ["left_mug"]
+        # an unrelated object's gone does not cancel the timer
+        env.out.clear()
+        env.handle("object_gone", what="mug")
+        env.handle("object_appeared", what="mug")
+        env.handle("object_gone", what="cup")
+        assert len(env.eng.pending()) == 1
+    finally:
+        env.close()
+
+
 def test_between_wraps_midnight_and_weekdays():
     env = Env(rules(
         "  - name: night\n    when: {type: zone_entered, between: '23:00-05:00'}\n    actions: [{message: x}]\n",

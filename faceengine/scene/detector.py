@@ -7,7 +7,8 @@
 File selection. The ONNX lives at CACHE/onnx/<stem>.onnx with a sidecar <stem>.json written by scene/export.py, where
 stem = onnx_stem(model, vocab.active_hash(), w, h) and (w, h) = input_size(frame, scene_imgsz). If the exact shape
 is missing, any shape with the same hash is used (the frame is letterboxed into it). If the active vocabulary has
-no export yet (a VocabRebuilder is still building it), the default vocabulary's export is used and `stale` is set.
+no export yet (a VocabRebuilder is still building it), the default vocabulary's export (StaticVocab.from_cfg), else
+the whole catalog's (StaticVocab.catalog), is used and `stale` is set.
 
 Device policy. dev_scene is tried left to right (backends.Model). Without the TensorRT engine file for the stem,
 and with scene_build_live off, the TensorRT entries are dropped: no live 1 GiB-workspace build on the 4 GB card.
@@ -207,11 +208,15 @@ class SceneDetector:
             raise SceneUnavailable("missing", "no object classes are enabled")
         found = find_onnx(model, self.wanted_hash, w, h)
         if found is None:
-            default = StaticVocab.from_cfg(cfg)
-            dh = default.active_hash()
-            if dh != self.wanted_hash:
-                found = find_onnx(model, dh, w, h)
-                self.stale = found is not None
+            # no export for this list yet: the §19.2 default set's export, else the whole catalog's (both are
+            # setup-time exports; a catalog export detects a superset, the class names come from its sidecar)
+            for fallback in (StaticVocab.from_cfg(cfg), StaticVocab.catalog(cfg)):
+                fh = fallback.active_hash()
+                if fh != self.wanted_hash:
+                    found = find_onnx(model, fh, w, h)
+                    if found is not None:
+                        self.stale = True
+                        break
         if found is None:
             raise SceneUnavailable("missing", missing_reason(model, want_names, self.wanted_hash, w, h))
         path, sc = found

@@ -94,6 +94,7 @@ class FrameResult:
     timings: dict = field(default_factory=dict)
     src: object = None                # the Camera that produced the frame (results of a previous source are stale)
     analysed: bool = True             # False: a preview / warm-up publish (views=[] means "not analysed", not "nobody")
+    gen: int | None = None            # ids.gen that produced the views (stamped after any cut for this frame)
 
 
 class StageTimer:
@@ -345,7 +346,8 @@ class Engine:
                 # unknown-people pool). A video's first frame: it is analysed next, which can take minutes
                 # when the detectors are built for a new frame size - meanwhile the picture is the video's,
                 # not the previous source's last frame with its (clickable) people.
-                self._publish_result(FrameResult(frame, idx, ts, [], dict(self.timer.v), cam, analysed=False))
+                self._publish_result(FrameResult(frame, idx, ts, [], dict(self.timer.v), cam, analysed=False,
+                                                 gen=self.ids.gen))
                 if preview:
                     continue
             try:
@@ -392,7 +394,7 @@ class Engine:
         self._det_times.append(t2)
         if len(self._det_times) > 1:
             self.fps_det = (len(self._det_times) - 1) / (self._det_times[-1] - self._det_times[0])
-        self._publish_result(FrameResult(frame, idx, ts, views, dict(self.timer.v), cam))
+        self._publish_result(FrameResult(frame, idx, ts, views, dict(self.timer.v), cam, gen=self.ids.gen))
 
     @staticmethod
     def _put(q: queue.Queue, item, on_drop):

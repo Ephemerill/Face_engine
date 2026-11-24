@@ -173,6 +173,9 @@ def test_defaults_required_forced_on():
         assert names == list(dict.fromkeys(cat)), names
         assert len(keys) == len(names) and keys[0] == Path(text_emb_name(cfg.scene_model, names[0])).stem
         assert all(es[n]["active"] for n in names)
+        # the runtime fallback without scene.vocab (StaticVocab.from_cfg) runs the same classes
+        from faceengine.scene.types import default_active_names
+        assert set(names) == set(default_active_names(cfg)), (names, default_active_names(cfg))
 
 
 def test_roundtrip_bak_and_corrupt():

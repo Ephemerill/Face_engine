@@ -126,6 +126,7 @@ class SceneWorker(threading.Thread):
         self._prop_lock = threading.Lock()
         self._force_detect = False
         self._obj: dict[str, dict] = {}           # class -> debounce state
+        self._watch_cache: tuple | None = None    # (key, class -> entry) for _event_classes
         self._halt = threading.Event()             # (Thread has its own _stop)
         self._aligner_factory = aligner_factory
         if store is not None:
@@ -181,7 +182,8 @@ class SceneWorker(threading.Thread):
         return fut
 
     def set_progress(self, text: str | None) -> None:
-        """Progress text shown while state is "rebuilding" (for a VocabRebuilder; optional)."""
+        """Progress text of a vocabulary rebuild (for a VocabRebuilder; optional). Kept until the caller clears it
+        with ""/None, whatever the worker state (it is "ok" while the rebuilder embeds and exports)."""
         self.progress = text or ""
 
     def reload(self) -> concurrent.futures.Future:
@@ -228,7 +230,7 @@ class SceneWorker(threading.Thread):
         try:
             det = self.detector_factory(self.cfg, w, h, self.vocab)
         except Exception as e:
-            reason = e.reason if isinstance(e, SceneUnavailable) else str(e).splitlines()[0][:200]
+            reason = e.reason if isinstance(e, SceneUnavailable) else _first_line(e)[:200]
             log.warning("scene detector reload failed: %s", reason)
             self.emit("scene_vocab_failed", level="warn", data={"reason": reason, "tail": "", "code": 1})
             if self.detector is not None:
@@ -409,9 +411,9 @@ class SceneWorker(threading.Thread):
             pass
 
     def _set_state(self, state: str, reason: str, emit: bool = True) -> None:
+        # progress is owned by set_progress (the VocabRebuilder sets it while embedding / exporting, when this
+        # worker is still "ok", and clears it when done): a state change never wipes it
         self.state, self.reason = state, reason
-        if state != "rebuilding":
-            self.progress = ""
         if emit and (state, reason) != self._emitted_state:
             self._emitted_state = (state, reason)
             level = "warn" if state in ("missing", "error") else "info"
@@ -563,13 +565,25 @@ class SceneWorker(threading.Thread):
 
     # ------------------------------------------------------------------ object events
     def _event_classes(self, names) -> dict[str, dict]:
-        """class name -> vocabulary entry (or a minimal one) for classes that emit object events."""
+        """class name -> vocabulary entry (or a minimal one) for classes that emit object events. Cached per
+        vocabulary revision (VocabStore.entries_rev(), else its version), class list and scene_event_classes."""
+        vocab = self.vocab
+        rev_fn = getattr(vocab, "entries_rev", None)
+        try:
+            rev = rev_fn() if rev_fn is not None else getattr(vocab, "version", None)
+        except Exception:
+            rev = None
+        key = (id(vocab), rev, tuple(names), str(getattr(self.cfg, "scene_event_classes", "")))
+        cached = self._watch_cache
+        if rev is not None and cached is not None and cached[0] == key:
+            return cached[1]
         listed = set(self.cfg.list("scene_event_classes")) if hasattr(self.cfg, "list") else set()
         out: dict[str, dict] = {}
         for n in names:
-            e = vocab_entry(self.vocab, n)
+            e = vocab_entry(vocab, n)
             if n in listed or (e is not None and e.get("events")):
                 out[n] = e or {"id": n, "name": n, "kind": "builtin"}
+        self._watch_cache = (key, out)
         return out
 
     def _object_events(self, res, objs) -> None:
@@ -643,6 +657,19 @@ class SceneWorker(threading.Thread):
         if duration is not None:
             fields["duration"] = max(0.0, float(duration))
         self.emit(typ, data=data, **fields)
+
+    def latest_pair(self):
+        """(latest SceneResult, the engine result it analysed) when they still belong together, else None: lets a
+        still be frozen on exactly the frame its detections came from (Objects page click-to-track)."""
+        lat, res = self.latest, self._last_res
+        if lat is None or res is None or getattr(res, "frame", None) is None:
+            return None
+        try:
+            if int(res.idx) != int(lat.idx) or id(res.src) != lat.src_id:
+                return None
+        except Exception:
+            return None
+        return lat, res
 
     # ------------------------------------------------------------------ health
     def health(self) -> dict:

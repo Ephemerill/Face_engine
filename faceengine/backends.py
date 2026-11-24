@@ -308,6 +308,19 @@ def _onnx_input_name(path: Path) -> str:
     return [i.name for i in m.graph.input if i.name not in init][0]
 
 
+def _error_line(e: BaseException, limit: int = 160) -> str:
+    """The first line of an exception message that says something. OpenVINO messages start with a location line
+    ("Exception from src\\inference\\src\\cpp\\core.cpp:120:") and put the cause ("Check '...' failed at ...")
+    after it: lines starting with "Exception from" or ending with ':' are skipped while a later line exists."""
+    lines = [ln.strip() for ln in str(e).splitlines() if ln.strip()]
+    if not lines:
+        return type(e).__name__
+    for ln in lines:
+        if not (ln.startswith("Exception from") or ln.endswith(":")):
+            return ln[:limit]
+    return lines[0][:limit]
+
+
 class Model:
     """A compiled model with a fixed input shape, placed on the first device that works."""
 
@@ -336,7 +349,7 @@ class Model:
                 self.runner.run(np.zeros(self.shape, np.float32))  # warm-up / validate
                 break
             except Exception as e:  # try next device
-                errors.append(f"{d}: {str(e).splitlines()[0][:160]}")
+                errors.append(f"{d}: {_error_line(e)}")
                 self.runner = None
         if self.runner is None:
             raise RuntimeError(f"[{self.label}] no device worked:\n  " + "\n  ".join(errors))

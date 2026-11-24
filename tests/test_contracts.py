@@ -385,6 +385,33 @@ def test_mask_url_cases():
     assert mask_url("http://h/x?access_key=a&api_key=b&client_secret=c") == \
         "http://h/x?access_key=***&api_key=***&client_secret=***"
     assert mask_url("rtsp://h/x?keyframe=1&subtype=0&channel=2") == "rtsp://h/x?keyframe=1&subtype=0&channel=2"
+    # short camera parameter names, matched whole (not as stems)
+    from faceengine.redact import has_credentials, is_secret_param
+    assert mask_url("rtsp://h/x?pw=abc") == "rtsp://h/x?pw=***"
+    assert mask_url("rtsp://h/x?u=admin&p=secret&ch=1") == "rtsp://h/x?u=***&p=***&ch=1"
+    assert mask_url("rtsp://h/x?usr=a&uid=b&login=c&pin=1234&sessionid=s&ticket=t") == \
+        "rtsp://h/x?usr=***&uid=***&login=***&pin=***&sessionid=***&ticket=***"
+    assert has_credentials("rtsp://h/x?pw=abc") and has_credentials("rtsp://h/x?usr=a&p=b")
+    for plain in ("rtsp://h/x?group=1&step=2&loop=0&profile=main&stream=0", "rtsp://h/x?id=4"):
+        assert mask_url(plain) == plain and not has_credentials(plain), plain
+    assert is_secret_param("pw") and is_secret_param("P") and not is_secret_param("group")
+
+
+def test_mask_bare_assignments_and_argv():
+    from faceengine.redact import mask_argv
+    assert mask_text("python run.py --set http_token=Sup3rSecret --set http_host=0.0.0.0") == \
+        "python run.py --set http_token=*** --set http_host=0.0.0.0"
+    assert mask_text("login failed: password=hunter2, retry") == "login failed: password=***, retry"
+    assert mask_text("X-Api-Key: abc123def") == "X-Api-Key: ***"
+    for plain in ("tokens=5 queued", "keyframe=1", "token=${HTTP_TOKEN}"):
+        assert mask_text(plain) == plain, (plain, mask_text(plain))
+    argv = ["python", "run.py", "--serve", "--set", "http_token=Sup3rSecret", "--set=ntfy_key=abc",
+            "--set", "http_host=0.0.0.0", "--set", "source=rtsp://u:p@h/x?pw=1", "--source", "rtsp://u:p@h/x"]
+    out = mask_argv(argv)
+    assert out == ["python", "run.py", "--serve", "--set", "http_token=***", "--set=ntfy_key=***",
+                   "--set", "http_host=0.0.0.0", "--set", "source=rtsp://***@h/x?pw=***", "--source",
+                   "rtsp://***@h/x"], out
+    assert "Sup3rSecret" not in " ".join(out) and "abc" not in " ".join(out)
 
 
 def test_mask_text_in_free_text():
@@ -398,6 +425,58 @@ def test_mask_text_in_free_text():
     assert mask_text(line) == line
     assert mask_text("could not open rtsp://admin:pa ss@h/x now") == "could not open rtsp://***@h/x now"
     assert mask_text("open rtsp://admin:pa/ss@h/x failed") == "open rtsp://***@h/x failed"
+
+
+def test_mask_text_notifier_secrets():
+    tg = "HTTPError for https://api.telegram.org/bot123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw/sendMessage"
+    out = mask_text(tg)
+    assert "AAHdq" not in out and out.endswith("/bot***/sendMessage"), out
+    dc = "POST https://discord.com/api/webhooks/1122334455/abcDEF-123_xyzXYZ987654 failed: 404"
+    out = mask_text(dc)
+    assert "abcDEF" not in out and "/webhooks/1122334455/*** failed: 404" in out, out
+    hdr = "headers={'Authorization': 'Bearer sk-live-0123456789abcdef', 'X': 1}"
+    out = mask_text(hdr)
+    assert "0123456789" not in out and "'Authorization': 'Bearer ***'" in out, out
+    assert mask_text("Authorization: Basic dXNlcjpwYXNz") == "Authorization: Basic ***"
+    assert mask_text("authorization=Zm9vYmFyYmF6") == "authorization=***"
+    assert mask_text("got Bearer eyJhbGciOiJIUzI1NiJ9.e30.x end") == "got Bearer *** end"
+    for s in (tg, dc, hdr, "Authorization: Basic dXNlcjpwYXNz"):       # idempotent
+        assert mask_text(mask_text(s)) == mask_text(s)
+    for plain in ("Authorization: Bearer ${TOKEN}", "the bearer of bad news", "see /bottle/x and webhooks docs",
+                  "Authorization failed"):
+        assert mask_text(plain) == plain, (plain, mask_text(plain))
+
+
+def test_error_budget_masks_errors():
+    import logging as _logging
+    recs = []
+
+    class H(_logging.Handler):
+        def emit(self, r):
+            recs.append(r.getMessage())
+    h = H()
+    lg = _logging.getLogger("faceengine.plugins")
+    lg.addHandler(h)
+    try:
+        def boom():
+            raise RuntimeError("could not reach rtsp://admin:hunter2@cam/x?token=abc123")
+        b = ErrorBudget("p", 2)
+        b.call(boom)
+        b.call(boom)
+    finally:
+        lg.removeHandler(h)
+    assert "hunter2" not in b.last_error and "abc123" not in b.last_error, b.last_error
+    assert recs and all("hunter2" not in m and "abc123" not in m for m in recs), recs
+
+
+def test_backend_error_line_skips_location_lines():
+    from faceengine.backends import _error_line
+    e = RuntimeError("Exception from src\\inference\\src\\cpp\\core.cpp:120:\n"
+                     "Check 'x' failed at src/plugin.cpp:42:\nGatherElements shape inference failed")
+    assert _error_line(e).startswith("Check 'x' failed") or _error_line(e).startswith("GatherElements"), _error_line(e)
+    assert not _error_line(e).startswith("Exception from")
+    assert _error_line(RuntimeError("")) == "RuntimeError"
+    assert _error_line(ValueError("plain one\nmore")) == "plain one"
 
 
 def test_has_credentials():

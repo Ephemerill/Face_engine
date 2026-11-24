@@ -379,6 +379,22 @@ def test_detector_falls_back_to_default_vocabulary():
         assert abs(d.conf_array()[0] - 0.7) < 1e-6
 
 
+def test_detector_falls_back_to_catalog_export():
+    """No export for the active list nor the default set: a setup-time catalog export runs (stale)."""
+    cfg = _cfg()
+    catalog = StaticVocab.catalog(cfg).active()[0]
+    fv = FakeVocab({"door": ("door", "builtin", False, None), "Sam's mug": ("v_1", "visual", True, 0.5)})
+    with TmpCache() as tc:
+        tc.add(cfg.scene_model, catalog, 640, 384)
+        d = SceneDetector(cfg, 1920, 1080, fv, model_factory=FakeModel)
+        assert d.stale and d.names == catalog
+        default = StaticVocab.from_cfg(cfg).active()[0]
+        if default != catalog:                              # the default set's export is preferred once it exists
+            tc.add(cfg.scene_model, default, 640, 384)
+            d = SceneDetector(cfg, 1920, 1080, fv, model_factory=FakeModel)
+            assert d.stale and d.names == default
+
+
 def test_detector_detect_end_to_end_and_frame_untouched():
     cfg = _cfg(scene_conf=0.3)
     vocab = StaticVocab(NAMES)
@@ -490,6 +506,51 @@ def _drive(w, eng, t0, t1, views=(), dt=0.1, timer=None):
         w.step(res, t)
         t = round(t + dt, 6)
     return t
+
+
+def test_worker_progress_survives_state_changes():
+    """The rebuilder's progress text (set while the worker is "ok": embedding / exporting) is kept across the
+    worker's own state changes and cleared only by set_progress("")."""
+    w, eng, col = _worker()
+    _drive(w, eng, 0.0, 2.0, [mk_view(1, ident=3)])
+    assert w.state == "ok"
+    w.set_progress("Updating… embedding 1 word")
+    w._set_state("ok", "")
+    w._set_state("rebuilding", "loading the new object list", emit=False)
+    w._set_state("ok", "", emit=False)
+    assert w.progress == "Updating… embedding 1 word"
+    w.set_progress("")
+    assert w.progress == ""
+    w.set_progress(None)
+    assert w.progress == ""
+
+
+def test_worker_event_classes_cached_per_vocab_revision():
+    class RevVocab(StaticVocab):
+        def __init__(self, names):
+            super().__init__(names)
+            self.events = set()
+            self.rev = 0
+            self.lookups = 0
+
+        def entries_rev(self):
+            return self.rev
+
+        def entry_for(self, name):
+            self.lookups += 1
+            return {"id": name, "name": name, "kind": "builtin", "events": name in self.events}
+
+    v = RevVocab(NAMES)
+    w, eng, col = _worker(vocab=v)
+    assert w._event_classes(NAMES) == {}
+    n = v.lookups
+    for _ in range(5):
+        w._event_classes(NAMES)
+    assert v.lookups == n                                  # same revision: no per-class lookups
+    v.events.add(NAMES[0])
+    assert w._event_classes(NAMES) == {}                   # not re-read until the revision moves
+    v.rev += 1
+    assert list(w._event_classes(NAMES)) == [NAMES[0]] and v.lookups > n
 
 
 def test_worker_rate_people_vs_idle_and_stale_skipped():

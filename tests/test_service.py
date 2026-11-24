@@ -204,6 +204,36 @@ def test_health_result_age_transitions():
         assert len(col) == 2
 
 
+def test_health_detector_build_is_not_a_stall():
+    from types import SimpleNamespace
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = ManualClock(100.0)
+        eng = FakeEngine()
+        eng.facedet = SimpleNamespace(building=True)
+        eng.person = SimpleNamespace(building=False)
+        cfg, col, mon = _health(tmp, eng, clock, supervise_boot_s=120.0)
+        eng.publish(mk_res(0.0, []))
+        for _ in range(10):                                              # 100 s of a first-frame TRT build
+            clock.advance(10.0)
+            s = mon.step()
+            assert s["state"] == "degraded" and "detector building (one-time)" in s["reasons"], s
+        assert mon.fatal_for() == 0.0 and col.types() == []
+        eng.facedet.building = False                                     # done: the result age restarts now
+        clock.advance(cfg.health_result_age_s - 1.0)
+        assert mon.step()["state"] == "ok"
+        clock.advance(2.0)
+        assert mon.step()["state"] == "failed"
+        # a build that outlasts supervise_boot_s counts as a hang again
+        eng.publish(mk_res(1.0, []))
+        eng.person.building = True
+        mon.step()
+        clock.advance(cfg.supervise_boot_s + 1.0)
+        mon.step()
+        clock.advance(cfg.health_result_age_s + 1.0)
+        s = mon.step()
+        assert s["state"] == "failed" and any("no new frame" in r for r in s["reasons"]), s
+
+
 def test_health_camera_stall_reconnect_recover():
     with tempfile.TemporaryDirectory() as tmp:
         clock = ManualClock(100.0)

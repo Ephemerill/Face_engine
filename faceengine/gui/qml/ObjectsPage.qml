@@ -38,7 +38,7 @@ Item {
     onVisibleChanged: {
         if (!visible) { cancelBox(); return }
         svc.resortVocab()
-        if (backend.status === "running" && !page.st.hasStill) svc.captureStill()
+        if (backend.status === "running") svc.refreshStill(120)    // none yet, or a stale one after a long gap
     }
     Shortcut { sequence: "Esc"; enabled: page.visible && (page.dragging || page.asking); onActivated: page.cancelBox() }
 
@@ -58,6 +58,31 @@ Item {
         }
         MouseArea { id: bma; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                     onClicked: bt.toggled(!bt.on) }
+    }
+    // Per-entry detection confidence: click cycles Auto (the global setting) -> Loose -> Firm -> Strict.
+    component ConfPill: Rectangle {
+        id: cp
+        property real conf: 0
+        property string entryId: ""
+        readonly property var steps: [0, 0.15, 0.35, 0.5]
+        readonly property var names: ["Auto", "Loose", "Firm", "Strict"]
+        readonly property int at: {
+            var best = 0
+            for (var i = 1; i < steps.length; i++)
+                if (Math.abs(steps[i] - conf) < Math.abs(steps[best] - conf)) best = i
+            return best
+        }
+        width: cpl.implicitWidth + 12; height: 20; radius: 6
+        color: cpa.pressed ? Theme.pressed : (cpa.containsMouse ? Theme.hover : "transparent")
+        border.width: 0.5
+        border.color: Theme.separator
+        Text { id: cpl; anchors.centerIn: parent; text: cp.names[cp.at]
+               font.family: Theme.font; font.pixelSize: 11; color: cp.at > 0 ? Theme.accent : Theme.secondary }
+        MouseArea { id: cpa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                    onClicked: svc.setVocabConf(cp.entryId, cp.steps[(cp.at + 1) % cp.steps.length]) }
+        ToolTip.visible: cpa.containsMouse
+        ToolTip.delay: 600
+        ToolTip.text: "How sure the detector must be: Loose finds more (and more mistakes), Strict fewer. Auto uses the global setting."
     }
     component SectionTitle: Item {
         property alias text: tl.text
@@ -122,7 +147,7 @@ Item {
                     ObjectOverlay {
                         id: dets
                         anchors.fill: parent
-                        model: svc.sceneObjects
+                        model: svc.stillObjects       // detections of exactly this still, so click-to-track crops the right region
                         showConf: true
                         opacity: page.dragging || page.asking ? 0.35 : 1
                     }
@@ -541,6 +566,7 @@ Item {
                                     anchors.rightMargin: 8
                                     anchors.verticalCenter: parent.verticalCenter
                                     spacing: 2
+                                    ConfPill { anchors.verticalCenter: parent.verticalCenter; conf: model.conf || 0; entryId: model.key }
                                     BellToggle { on: model.events; onToggled: (v) => svc.setVocabEvents(model.key, v) }
                                     MacButton { kind: "plain"; small: true; icon: "trash"; onClicked: svc.removeVocab(model.key) }
                                 }
@@ -615,6 +641,7 @@ Item {
                                     anchors.rightMargin: 8
                                     anchors.verticalCenter: parent.verticalCenter
                                     spacing: 2
+                                    ConfPill { anchors.verticalCenter: parent.verticalCenter; conf: model.conf || 0; entryId: model.key }
                                     BellToggle { on: model.events; onToggled: (v) => svc.setVocabEvents(model.key, v) }
                                     MacButton { kind: "plain"; small: true; icon: "trash"; onClicked: svc.removeVocab(model.key) }
                                 }

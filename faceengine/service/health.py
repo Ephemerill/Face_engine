@@ -116,6 +116,7 @@ class HealthMonitor(threading.Thread):
         # tracking state
         self._last_res = None
         self._res_changed = self._t0              # clock() when engine.result last changed identity
+        self._build_since: float | None = None    # clock() when a detector engine build (TensorRT) was first seen
         self._cam = None
         self._stalled = False
         self._stall_wall: float | None = None
@@ -215,6 +216,18 @@ class HealthMonitor(threading.Thread):
         if res is not self._last_res:
             self._last_res = res
             self._res_changed = now
+        # a first-frame detector build (new frame shape -> TensorRT engine) blocks the detect thread for minutes; it
+        # is expected, so it holds off the stale-result check, up to supervise_boot_s (a truly hung build still trips)
+        building = self._building(eng)
+        if building:
+            if self._build_since is None:
+                self._build_since = now
+            build_cap = float(getattr(cfg, "supervise_boot_s", 300.0))
+            building = build_cap <= 0 or now - self._build_since <= build_cap
+            if building:
+                self._res_changed = now            # the result age restarts once the build is done
+        else:
+            self._build_since = None
         result_age = now - self._res_changed
         threads = getattr(eng, "threads", None) or []
         detect_alive = any(getattr(t, "name", "") == "detect" and t.is_alive() for t in threads)
@@ -255,7 +268,7 @@ class HealthMonitor(threading.Thread):
         if not detect_alive and not ended:
             failed.append("detect thread is not running")
         limit = float(getattr(cfg, "health_result_age_s", 10.0))
-        res_stale = live and not stalled and not warming and not ended and result_age > limit
+        res_stale = live and not stalled and not warming and not building and not ended and result_age > limit
         if res_stale:
             failed.append(f"no new frame result for {result_age:.0f} s")
         fatal_s = float(getattr(cfg, "cam_stall_fatal_s", 600.0))
@@ -265,8 +278,10 @@ class HealthMonitor(threading.Thread):
             degraded.append(f"camera {cam_name} stalled ({stall_s:.0f} s)" if cam_name else "camera stalled")
         if warming and live:
             degraded.append("camera warming up")
+        if building:
+            degraded.append("detector building (one-time)")
         low = float(getattr(cfg, "health_fps_low", 3.0))
-        if live and not stalled and not warming and detect_alive and low > 0 and fps < low:
+        if live and not stalled and not warming and not building and detect_alive and low > 0 and fps < low:
             degraded.append(f"pipeline fps {fps:.1f} < {low:g}")
         scene = self._scene_health(svc)
         if scene.get("state") == "error":
@@ -314,6 +329,17 @@ class HealthMonitor(threading.Thread):
         return snap
 
     # ------------------------------------------------------------------ sections
+    @staticmethod
+    def _building(eng) -> bool:
+        """True while the face or person detector is building an engine for a new frame shape."""
+        for name in ("facedet", "person"):
+            try:
+                if getattr(getattr(eng, name, None), "building", False) is True:
+                    return True
+            except Exception:
+                continue
+        return False
+
     @staticmethod
     def _qsize(q) -> int | None:
         try:

@@ -225,6 +225,7 @@ class Config:
     vocab_rebuild_debounce_s: float = 3.0  # quiet time after the last edit before the detector is rebuilt
     vocab_embed_device: str = "cpu"        # embedding subprocess device: cpu | cuda (cpu protects the 4 GB card)
     vp_min_box_px: int = 16                # visual prompt: min box side on the still (px)
+    vocab_cache_keep: int = 4              # old vocabulary exports (ONNX / TensorRT / NPZ) kept on disk
     show_objects: bool = True              # GUI / web: draw detected objects on Live
     object_near_person: float = 0.6        # object events: "near" = centre within this many body heights
     # ---------------- places (landmarks / zones / doors) ----------------

@@ -173,6 +173,9 @@ class Bridge(QObject):
         self.engine = None
         self.gallery = None
         self.services = None                     # service.runtime.Services (events, places, scene, web), or None
+        self._boot_lock = threading.Lock()       # boot thread hand-over vs shutdown()
+        self._quitting = False                   # shutdown() ran: a start-up still running stops what it began
+        self._boot_thread: threading.Thread | None = None
         self._status, self._error = "loading", ""
         self._sink: QVideoSink | None = None
         self._vp = (1280, 720)
@@ -218,40 +221,66 @@ class Bridge(QObject):
     # ------------------------------------------------------------------ boot
     def boot(self):
         def run():
+            eng = svc = None
             try:
                 from ..engine import Engine
                 eng = Engine(self.cfg)
+                if self._quitting:                   # quit during model loading: never start it
+                    return
                 eng.stop_at_eof = False
                 eng.start()
-                self._attach_services(eng)
-                self.engine, self.gallery = eng, eng.gallery
-                self._status = "running"
+                if not self._quitting:
+                    svc = self._make_services(eng)
+                with self._boot_lock:                # hand over to shutdown(), unless it already ran
+                    if not self._quitting:
+                        self.services = svc
+                        self.engine, self.gallery = eng, eng.gallery
+                        self._status = "running"
+                        return
+                log.info("quit while starting: stopping what the start-up began")
+                self._stop_started(svc, eng)
             except Exception as e:  # surfaced in the UI
                 log.exception("engine failed to start")
                 self._error = mask_text(str(e).splitlines()[0])[:300]
                 self._status = "error"
-        threading.Thread(target=run, daemon=True, name="boot").start()
+        self._boot_thread = threading.Thread(target=run, daemon=True, name="boot")
+        self._boot_thread.start()
 
     def _attach_services(self, eng):
+        """Start the event services for `eng` and hold them (self.services; None when they failed)."""
+        self.services = self._make_services(eng)
+        return self.services
+
+    def _make_services(self, eng):
         """Event services (bus, places, scene, health, web viewer): optional, the app works without them."""
         try:
             from ..service.runtime import attach_services
-            self.services = attach_services(eng, self.cfg, mode="gui")
+            return attach_services(eng, self.cfg, mode="gui")
         except Exception:
-            self.services = None
             log.exception("event services failed to start; the app works without them")
+            return None
+
+    @staticmethod
+    def _stop_started(svc, eng) -> None:
+        if svc:
+            try:
+                svc.stop()
+            except Exception:
+                log.exception("stopping the event services failed")
+        if eng:
+            eng.stop()
 
     @Slot()
     def shutdown(self):
         self.timer.stop()
         self.slow.stop()
-        if self.services:
-            try:
-                self.services.stop()
-            except Exception:
-                log.exception("stopping the event services failed")
-        if self.engine:
-            self.engine.stop()
+        with self._boot_lock:                        # a start-up still running stops what it began itself
+            self._quitting = True
+            svc, eng = self.services, self.engine
+        self._stop_started(svc, eng)
+        t = self._boot_thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=5.0)                      # let it finish stopping (service_stopping, sinks closed)
 
     # ------------------------------------------------------------------ properties
     @Property(str, notify=statusChanged)

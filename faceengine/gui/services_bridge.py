@@ -50,6 +50,7 @@ PLUGINS_S = 2.0
 PROPOSE_TIMEOUT_S = 30.0
 STILL_MAX_W = 1280                    # image://places/still is downscaled to this width
 OBJECTS_STALE_MIN_S = 4.0             # detections older than max(this, 2.5 passes) are not drawn
+STILL_SCENE_MAX_AGE_S = 5.0           # a still is frozen on the last scene-analysed frame when it is this fresh
 BOARD_METRICS = ("phone_minutes", "couch_hours", "fridge_visits")
 DEFAULT_QUAD = [[0.38, 0.36], [0.62, 0.36], [0.62, 0.64], [0.38, 0.64]]
 DEFAULT_LINE = [[0.36, 0.62], [0.64, 0.62]]
@@ -288,7 +289,8 @@ def _first(e: BaseException) -> str:
 class _Still:
     """The frozen frame the Places / Objects pages edit on, with the placement it was captured under."""
 
-    def __init__(self, frame: np.ndarray, mirror: bool, H: np.ndarray, boxes: list, version: int):
+    def __init__(self, frame: np.ndarray, mirror: bool, H: np.ndarray, boxes: list, version: int,
+                 src_id: int | None = None, objects=()):
         self.frame = frame
         self.mirror = bool(mirror)
         self.H = np.asarray(H, np.float64).reshape(3, 3).copy()
@@ -296,6 +298,8 @@ class _Still:
         self.version = version
         self.wall = time.time()
         self.qimage: QImage | None = None
+        self.src_id = src_id                    # id() of the camera it was taken from (cleared on a source switch)
+        self.objects = tuple(objects)           # scene detections of exactly this frame (empty when none matched)
 
     @property
     def placement(self) -> SimpleNamespace:
@@ -326,12 +330,14 @@ class ServicesBridge(QObject):
         self.proposalsModel = KeyedModel(["cls", "kind", "kindIndex", "poly", "line", "inside", "conf", "name",
                                           "color"])
         roles = ["name", "kind", "enabled", "userEnabled", "required", "reason", "events", "active", "state",
-                 "stateKind", "stateText", "examples", "thumb", "order"]
+                 "stateKind", "stateText", "examples", "thumb", "order", "conf"]
         self.vocabModel = KeyedModel(roles)
         self.vocabCommonModel = KeyedModel(roles)
         self.vocabWordsModel = KeyedModel(roles)
         self.vocabObjectsModel = KeyedModel(roles)
         self.objectsModel = KeyedModel(["cls", "name", "conf", "x1", "y1", "x2", "y2", "kind", "entryId", "color"])
+        self.stillObjectsModel = KeyedModel(["cls", "name", "conf", "x1", "y1", "x2", "y2", "kind", "entryId",
+                                             "color"])
         self._svc_seen: Any = False
         self._sub = None
         self._ev_rows: deque = deque(maxlen=EVENTS_MAX)
@@ -408,6 +414,11 @@ class ServicesBridge(QObject):
     @Property(QObject, constant=True)
     def sceneObjects(self):
         return self.objectsModel
+
+    @Property(QObject, constant=True)
+    def stillObjects(self):
+        """Detections of exactly the frozen still's frame (empty when the still is not a scene-analysed frame)."""
+        return self.stillObjectsModel
 
     @Property("QVariantMap", notify=stateChanged)
     def state(self):
@@ -517,6 +528,10 @@ class ServicesBridge(QObject):
             self._attach(s)
         self._drain_results()
         self._drain_toasts()
+        try:
+            self._check_still_source()
+        except Exception:
+            log.exception("still source check failed")
         if s is None:
             return
         now = self.clock()
@@ -661,9 +676,16 @@ class ServicesBridge(QObject):
         if eng is None or frame is None:
             self._toast("No camera picture yet - try again in a moment")
             return
+        s = self._services()
+        # prefer the frame the object detector last analysed, so its boxes (click-to-track) fit the picture exactly
+        objects: tuple = ()
+        pair = self._scene_pair(s, eng)
+        if pair is not None:
+            lat, res = pair
+            frame = res.frame
+            objects = tuple(lat.objects)
         src = getattr(res, "src", None)
         mirror = bool(getattr(src if src is not None else eng.camera, "mirror", False))
-        s = self._services()
         store = getattr(s, "places", None) if s is not None else None
         H = np.eye(3)
         if store is not None:
@@ -674,13 +696,59 @@ class ServicesBridge(QObject):
         boxes = [tuple(float(c) for c in v.box[:4]) for v in (getattr(res, "views", None) or ())
                  if getattr(v, "box", None) is not None]
         self._still_n += 1
-        self._still = _Still(np.array(frame, np.uint8, copy=True), mirror, H, boxes, self._still_n)
+        owner = src if src is not None else getattr(eng, "camera", None)
+        self._still = _Still(np.array(frame, np.uint8, copy=True), mirror, H, boxes, self._still_n,
+                             src_id=id(owner) if owner is not None else None, objects=objects)
+        self.stillObjectsModel.sync(self._object_rows(objects, getattr(s, "vocab", None) if s is not None else None))
         self._pl_key = None
         if s is not None:
             self._sync_places(s, self.clock())
             self._update_state(s, self.clock())
         else:
             self._emit_state_still()
+
+    @staticmethod
+    def _scene_pair(s, eng):
+        """(SceneResult, engine result) of the object detector's newest pass when it is recent and from the current
+        camera, else None."""
+        sc = getattr(s, "scene", None) if s is not None else None
+        fn = getattr(sc, "latest_pair", None)
+        if fn is None:
+            return None
+        try:
+            pair = fn()
+        except Exception:
+            return None
+        if pair is None:
+            return None
+        lat, res = pair
+        cam = getattr(eng, "camera", None)
+        if cam is not None and lat.src_id != id(cam):
+            return None
+        if time.time() - float(lat.wall) > STILL_SCENE_MAX_AGE_S:
+            return None
+        return pair
+
+    @Slot(float)
+    def refreshStill(self, max_age_s: float) -> None:
+        """Capture a still when there is none or it is older than max_age_s (a page re-opened after a long gap)."""
+        st = self._still
+        if st is None or time.time() - st.wall > float(max_age_s):
+            self.captureStill()
+
+    def _check_still_source(self) -> None:
+        """Drop the still when the source switched: it shows the previous camera's picture."""
+        st = self._still
+        if st is None or st.src_id is None:
+            return
+        cam = getattr(self._engine(), "camera", None)
+        if cam is None or id(cam) == st.src_id:
+            return
+        self._still = None
+        self.stillObjectsModel.sync([])
+        self._pl_key = None
+        self._dirty = True
+        self._emit_state_still()
 
     def _emit_state_still(self) -> None:
         st = self._still
@@ -989,7 +1057,9 @@ class ServicesBridge(QObject):
         v = getattr(s, "vocab", None)
         if v is None:
             return
-        rev = v.entries_rev()
+        # without a rebuilder (object detection off at start-up) nothing learns a new entry: say so, not "Learning…"
+        learner = getattr(s, "rebuilder", None) is not None
+        rev = (v.entries_rev(), learner)
         if rev == self._vocab_rev and not force:
             return
         self._vocab_rev = rev
@@ -997,12 +1067,15 @@ class ServicesBridge(QObject):
         rows = []
         for e in entries:
             sk, stext = self._entry_state(e)
+            if sk == "pending" and not learner:
+                sk, stext = "off", "Turn on object detection to learn it"
             rows.append(dict(key=e["id"], name=e["name"], kind=e["kind"], enabled=bool(e.get("enabled")),
                              userEnabled=bool(e.get("user_enabled")), required=bool(e.get("required")),
                              reason=e.get("reason") or "", events=bool(e.get("events")), active=bool(e.get("active")),
                              state=e.get("state") or "", stateKind=sk, stateText=stext,
                              examples=int(e.get("examples", 0) or 0),
-                             thumb=f"{e['id']}?v={int(e.get('examples', 0) or 0)}", order=0))
+                             thumb=f"{e['id']}?v={int(e.get('examples', 0) or 0)}", order=0,
+                             conf=float(e.get("conf") or 0.0)))           # 0 = the global scene_conf
         common = [r for r in rows if r["kind"] == "builtin"]
         known = set(self._common_order)
         ids = {r["key"] for r in common}
@@ -1052,14 +1125,30 @@ class ServicesBridge(QObject):
             self._submit("change that object", lambda: v.set_events(eid, bool(on)),
                          ok=None)
 
+    @Slot(str, float)
+    def setVocabConf(self, eid: str, conf: float) -> None:
+        """Per-entry confidence (0.01..0.99); 0 or less = back to the global scene_conf. No rebuild needed: the
+        detector re-reads per-class confidence on the next vocabulary version."""
+        v = self._vocab()
+        if v is None:
+            return
+        c = None if conf is None or float(conf) <= 0 else float(conf)
+        self._submit("change that object's confidence", lambda: v.set_conf(eid, c), ok=None)
+
+    def _learns(self) -> bool:
+        """True when a VocabRebuilder runs (object detection was on at start-up), so new entries get learnt."""
+        s = self._services()
+        return s is not None and getattr(s, "rebuilder", None) is not None
+
     @Slot(str)
     def addVocabText(self, name: str) -> None:
         v = self._vocab()
         if v is None:
             return
         clean = " ".join(str(name or "").split())
-        self._submit("add that word", lambda: v.add_text(clean),
-                     ok=f"Looking for “{clean}” - the detector updates in the background")
+        ok = (f"Looking for “{clean}” - the detector updates in the background" if self._learns() else
+              f"Saved “{clean}” - turn on object detection to start looking for it")
+        self._submit("add that word", lambda: v.add_text(clean), ok=ok)
 
     @Slot(str, float, float, float, float)
     def addVisualPrompt(self, name: str, x1: float, y1: float, x2: float, y2: float) -> None:
@@ -1073,8 +1162,9 @@ class ServicesBridge(QObject):
             return
         clean = " ".join(str(name or "").split())
         box = [min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)]
-        self._submit("track that object", lambda: v.add_visual(clean, st.frame, box),
-                     ok=f"Tracking “{clean}” - learning it in the background (about a minute)")
+        ok = (f"Tracking “{clean}” - learning it in the background (about a minute)" if self._learns() else
+              f"Saved “{clean}” - turn on object detection to learn and track it")
+        self._submit("track that object", lambda: v.add_visual(clean, st.frame, box), ok=ok)
 
     @Slot(str, str)
     def renameVocab(self, eid: str, name: str) -> None:
@@ -1154,9 +1244,13 @@ class ServicesBridge(QObject):
         if lat is self._lat_seen:
             return
         self._lat_seen = lat
-        v = getattr(s, "vocab", None)
+        self._obj_shown = True
+        self.objectsModel.sync(self._object_rows(lat.objects, getattr(s, "vocab", None)))
+
+    @staticmethod
+    def _object_rows(objects, v) -> list[dict]:
         rows, seen = [], {}
-        for o in sorted(lat.objects, key=lambda o: (o.cls, float(o.box[0]))):
+        for o in sorted(objects, key=lambda o: (o.cls, float(o.box[0]))):
             n = seen.get(o.cls, 0)
             seen[o.cls] = n + 1
             e = None
@@ -1171,8 +1265,7 @@ class ServicesBridge(QObject):
                              conf=round(float(o.conf), 3), x1=max(0.0, b[0]), y1=max(0.0, b[1]), x2=min(1.0, b[2]),
                              y2=min(1.0, b[3]), kind=kind, entryId=(e or {}).get("id", o.cls),
                              color=_OBJ_COLOR.get(kind, _OBJ_COLOR["builtin"])))
-        self._obj_shown = True
-        self.objectsModel.sync(rows)
+        return rows
 
     # ------------------------------------------------------------------ state maps
     def _scene_map(self, s) -> dict:

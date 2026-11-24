@@ -211,6 +211,121 @@ association, identity update) -> recognition worker (AdaFace on RTX, ArcFace on 
 unknown faces. Every stage drops stale work instead of queueing it, one bad frame or result never stops
 a thread, and results from a previous camera are discarded when the source changes.
 
+## Events, places, objects and behaviours
+
+On top of the recognition pipeline sits an event layer (design: `docs/EXTENSIONS_SPEC.md`). It reads each
+published result at up to `events_hz` (10 Hz) on its own thread and never slows the camera loop: with it on, the
+pipeline frame time measured the same as with it off (21.0 vs 21.1 ms at 30 fps on this laptop).
+
+**Events and sinks.** Each event has a run id, a sequence number, the source and wall time, a subject (`id:3` or
+`anon:7`) and typed fields. Examples are `person_entered_view` / `person_left_view`, `unknown_appeared`,
+`identity_changed`, `zone_entered` / `zone_left` / `zone_dwell`, `door_crossed`, `object_appeared` /
+`object_gone`, `behaviour_started` / `behaviour_ended`, `state_changed`, `rule_fired` and `daily_summary`.
+They go to these sinks:
+* `jsonl`: daily files in `data/events/events-YYYY-MM-DD.jsonl`, rotated at `events_max_mb` and kept for
+  `events_keep_days`.
+* `store`: SQLite in `data/events.db`, used for stats.
+* `ring`: the last 1000 events, used for the GUI and SSE.
+* `stdout`: with `--events-stdout`.
+
+Turn the whole layer off with `--set events_enable=false`.
+
+**Service mode and the web viewer.**
+```
+python run.py --serve                 # headless + web viewer on http://127.0.0.1:8765
+python run.py --serve --duration 60   # stop after a minute (exit 0)
+python run.py --supervise --serve     # restarted on crashes and hangs (heartbeat file)
+```
+The viewer is read-only. It shows the live annotated MJPEG, the event feed, a health pill, today's leaderboards
+and the detected objects. Its endpoints:
+* `/healthz` returns 200, or 503 when failed.
+* `/api/health`, `/api/events`, `/api/stats`, `/api/places` and `/api/vocab`.
+* `/events` is a Server-Sent Events stream that supports `Last-Event-ID`.
+* `/snapshot.jpg` and `/stream.mjpg`.
+
+The viewer binds to loopback only. For a non-loopback `http_host` you must set `http_token` (or
+`FACEENGINE_HTTP_TOKEN`), and every request must then carry it. If health stays failed for `watchdog_s`, the
+process exits with code 3, so a supervisor restarts it.
+
+**Camera credentials.** Write a stream source as `rtsp://${CAM_USER}:${CAM_PASS}@192.168.1.20/stream1` and put
+the values in environment variables or `data/secrets.env`. A URL with literal credentials is never saved, and
+logs, events and the UI only show `rtsp://***@...`.
+
+**Places (doors and zones).** You set them on the app's *Places* page:
+* Draw a zone, such as couch, bed, desk or fridge.
+* Draw a door line with an inside side.
+* Accept a suggestion: the object detector proposes doors, fridges, couches and beds.
+
+Places are stored per camera in `data/places/`, in the reference view's coordinates. When the camera is
+bumped, they are re-aligned by feature matching. Zones emit enter, leave and dwell events. A door emits
+`door_crossed` with a direction of `in` or `out`, and also fires when a person appears in it or vanishes
+into it.
+
+**Objects.** An open-vocabulary detector (YOLOE-26) runs at 1 Hz with people in view (0.2 Hz when the room is
+empty) on the iGPU. A governor slows it down if the pipeline feels it. You control it on the *Objects* page:
+* **Common things**: switches for the built-in catalog (door, cell phone, cup, laptop, tv, ...). Classes
+  that places or behaviours need stay on, with the reason shown.
+* **Custom words**: type anything to look for ("pizza box"). This needs the `clip` package, which
+  `setup_models.py` installs.
+* **Drag a box**: drag over an object on a captured still and name it ("Sam's mug"). The object becomes its
+  own class. Add more boxes under the same name to strengthen it.
+
+Each change rebuilds the detector in the background, which takes seconds to a minute. The old detector keeps
+running until the new one swaps in. Rebuilding embeds the new entries and exports a new ONNX. Turn on the
+bell on an entry for `object_appeared` / `object_gone` events, which name the nearest person. *Optimize for
+GPU* builds a TensorRT engine for the current list (minutes).
+
+**Behaviours.** These are built in:
+* `phone_use`
+* `posture` (sitting, standing, lying)
+* `lying_down`
+* `asleep`
+* `holding_object`
+
+Select them with `--set behaviours=all,-asleep`. Their tunables are `phone_min_s`, `posture_hold_s` and so on,
+in `config.py`.
+
+**Rules.** Copy `docs/rules.example.yaml` to `data/rules.yaml`. A rule has three parts:
+* `when`: an event type, plus optional person, place, object, duration, time-of-day and weekday conditions.
+* Options: `for` (still ongoing after N minutes), `cooldown` and `quiet_hours`.
+* `actions`: notifications with templated messages, such as `{name}`, `{duration_min}` or
+  `{today_phone_minutes}`.
+
+The file is reloaded while the engine runs. `notify_dry_run` is on by default, so every notification is only
+logged. Notifier secrets go in `${ENV}` placeholders.
+
+**Stats.** Daily metrics and leaderboards are computed from `data/events.db`. The metrics are
+`phone_minutes`, `couch_hours`, `sleep_hours`, `fridge_visits`, `homecomings` and `seen_minutes`. They appear
+on the Events page and in the web viewer, and on the command line:
+```
+python -m faceengine.events.stats --day 2026-11-24
+python -m faceengine.events.stats --metric phone_minutes --days 7
+python tools/replay_events.py clip.mp4      # run a recording through the event layer offline
+```
+
+**Adding a prank plugin.** Drop a `.py` file in `plugins/`. It loads at start-up, and it is active at once
+because `behaviours` defaults to `all`:
+```python
+from faceengine.behaviours import EpisodeBehaviour, behaviour
+
+@behaviour("fridge_raid")
+class FridgeRaid(EpisodeBehaviour):
+    defaults = dict(min_s=20.0, gap_s=5.0, after_hour=23)
+
+    def score(self, p, ctx):                  # 0..1 per person per step; None = can't tell
+        return 1.0 if "fridge" in p.zone_kinds and ctx.hour >= self.p.after_hour else 0.0
+```
+A plugin like this emits `behaviour_started` / `behaviour_ended` with `what: fridge_raid`, and a rule can turn
+that into a message:
+```yaml
+- name: fridge_raid_alert
+  when: {type: behaviour_started, what: fridge_raid}
+  actions: [{notify: [log], message: "{name} is raiding the fridge at {time}"}]
+```
+Tune it without editing the file with `--set "plugin_opts=fridge_raid.min_s=30"`. A plugin that keeps
+raising is disabled on its own, and the others keep running. See `plugins/README.md` for the state and custom
+kinds, the per-person context and object needs, and `plugins/example_fridge_raid.py` for the full example.
+
 ## Configuration
 
 Every tunable is in `faceengine/config.py`. Override with `--set key=value` or `--config file.yaml`,
@@ -226,6 +341,14 @@ python tests/test_contact.py      # hugs: track breaks, id exchanges, wrong-body
 python tests/test_phantom.py      # weak matches to known people must not become new people
 python tests/test_video.py        # video playback (pause/seek/end/clock), per-scene identity memory
 ```
+The event layer has its own tests:
+* events and contracts: `test_contracts.py`, `test_bus.py`, `test_presence.py`, `test_rules.py` and
+  `test_stats.py`;
+* places and objects: `test_places.py`, `test_align.py`, `test_scene.py` and `test_vocab.py`;
+* behaviours: `test_behaviours.py`;
+* service mode and the GUI bridge: `test_service.py`, `test_http.py`, `test_camera_health.py`,
+  `test_gui_services.py` and `test_tools_events.py`.
+
 (CPU only, synthetic embeddings.) Accuracy tools: `eval_widerface.py`, `eval_distance.py`, `eval_lfw.py`,
 `eval_lowres.py`, `eval_video.py`, `eval_quality.py`.
 

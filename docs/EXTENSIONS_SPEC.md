@@ -169,7 +169,8 @@ tests/fakes.py + new test_*.py                 N  (§14)
 ### 4.1 faceengine/engine.py (WP1)
 
 1. **FrameResult** gets a new last field: `analysed: bool = True  # False: a preview / warm-up publish (views=[] means "not analysed", not "nobody")`.
-2. **Line 324**: `self._publish_result(FrameResult(frame, idx, ts, [], dict(self.timer.v), cam, analysed=False))`.
+   (Amended, integration:) and after it `gen: int | None = None`: the `ids.gen` that produced the views, stamped at both publishes below (after any `_cut()` for that frame). FrameFeed uses it for exact seek cuts (§9.2).
+2. **Line 324**: `self._publish_result(FrameResult(frame, idx, ts, [], dict(self.timer.v), cam, analysed=False, gen=self.ids.gen))`; the analysed publish in `_process` passes `gen=self.ids.gen` too.
 3. **New method** after `latest()`:
    ```python
    def next_result(self, prev, timeout=0.5) -> FrameResult | None:
@@ -372,8 +373,13 @@ The contract in full:
 ## 5. Credentials (faceengine/redact.py, faceengine/logsetup.py)
 
 ```python
-_URL_CRED = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)([^/\s]*@)")          # userinfo up to the LAST @ before host
-_QS_CRED  = re.compile(r"(?i)([?&;](?:user(?:name)?|pass(?:word)?|pwd|token|auth|key|secret|sig)=)[^&\s]+")
+# AMENDED (the code in faceengine/redact.py is authoritative):
+_URL_CRED = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)([^\s?#]*@)")       # userinfo up to the LAST @ before ?/#/space
+_QS_NAME  = r"\w*(?:user(?:name)?|pass\w*|pwd|token|auth\w*|key|secret|cred\w*|sig(?:nature)?)"   # name STEMS
+_QS_CRED  = re.compile(rf"(?i)([?&;]{_QS_NAME}=)([^&\s#]+)")   # authbasic=, passphrase=, api_key=, client_secret=
+# + a whitespace fallback for "user:pa ss@" (not a ":<port>/"), and mask_text also hides telegram /bot<id>:<token>,
+#   /webhooks/<id>/<token> and Authorization / Bearer credentials. is_secret_param(name) / is_safe_value(v) are
+#   shared with scene.types.place_scene_key.
 def mask_url(s: str) -> str     # "rtsp://***@host:554/x?pwd=***"; idempotent; non-URLs unchanged; None -> ""
 def mask_text(s: str) -> str    # the same substitutions anywhere in free text (exception messages, log lines)
 def has_credentials(s) -> bool  # literal userinfo or secret query value; "${VAR}" placeholders do NOT count
@@ -385,7 +391,7 @@ class RedactingFormatter(logging.Formatter):
     def format(self, record): return mask_text(super().format(record))   # covers msg, args AND tracebacks
 ```
 
-- The userinfo regex must handle `rtsp://u:p@ss@host/x`, giving `rtsp://***@host/x`. Use `[^/\s]*@` greedily within the authority, which is the part before the first `/` after `://`.
+- The userinfo regex must handle `rtsp://u:p@ss@host/x`, giving `rtsp://***@host/x`. (Amended:) it runs greedily to the LAST `@` before the first `?`, `#` or whitespace, so a password containing `/` (`rtsp://u:pa/ss@host/x`) is masked whole too; a rare path containing `@` is over-masked, which is harmless.
 - **`logsetup.setup_logging(cfg, log_file=ROOT/"data"/"faceengine.log")`:**
   - Removes handlers it added before (tagged with `_fe = True`).
   - Adds a `RotatingFileHandler(2_000_000, backupCount=2, utf-8)`, plus a `StreamHandler()` when `sys.stderr is not None`.
@@ -627,7 +633,9 @@ class FrameFeed(threading.Thread):
 ```
 while running:
     res = engine.next_result(prev, timeout=0.25)        # getattr fallback: poll engine.result is not prev
-    tick analysers at 1 Hz (wall) regardless
+                                                        # (returns early -> wait out the rest on the stop event)
+    tick analysers at 1 Hz regardless                   # AMENDED: gated on time.monotonic(); the tick gets a
+                                                        # jump-free wall = last step's wall + monotonic since
     if res is None: continue
     if res.src is not engine.camera: prev = res; continue      # stale result of the previous source
     if time.perf_counter() < next_t: sleep(next_t - now); res2 = engine.result; use res2 if valid (newest)
@@ -636,16 +644,18 @@ while running:
 
 **`process(res)`:**
 
-1. **Skip non-analysed results.** Skip when `getattr(res, "analysed", True) is False`. Fallback when the attribute is missing: `not res.views and (res.src.paused or res.src.warming)`.
-2. **Cuts.**
-   - A new source (`res.src is not self._src`) calls `on_cut("source")` for every analyser, which flushes lefts with reason `source_changed`, then emits `source_changed {name: res.src.name, is_file}`.
-   - Otherwise, a change of `engine.ids.gen` (a seek, or a reset on the same source) calls `on_cut("gen")`, which clears only the vkey maps.
+(AMENDED: steps 1 and 2 run in this order, so a new source is cut on its FIRST result, even a preview; §9.3's `source_changed` reason depends on it.)
+
+1. **Source cut.** A new source (`res.src is not self._src`) calls `on_cut("source")` for every analyser, which flushes lefts with reason `source_changed`, then emits `source_changed {name: res.src.name, is_file}`. This happens even when the result is a preview.
+2. **Skip non-analysed results.** Skip when `getattr(res, "analysed", True) is False`. Fallback when the attribute is missing: `not res.views and (res.src.paused or res.src.warming)`.
+3. **Gen cut.** Otherwise, a change of generation (a seek, or a reset on the same source) calls `on_cut("gen")`, which clears only the vkey maps.
+   - The generation is `res.gen` (FrameResult.gen, stamped by the engine with `ids.gen` after any cut for that frame). When a result has no `gen`, `engine.ids.gen` is the fallback, and the result that first shows the change is held once (it may be the old gen's last result).
    - Seeks are NOT detected from ts gaps, because a live stall also makes ts jump.
-3. **Wall time.** For a live source: `time.time() - max(0, engine.clock() - res.ts)`. For a file: `time.time()`, with `media_pos` placed in `data` where relevant.
-4. **Build `people`** once with `build_people(res.views, W, H)`. This is pure and tested.
-5. **Attach scene data.** `objects` and `placement` come from `scene.latest` / `scene.placement`, used only when `src_id == id(res.src)` and the age is at most `scene_hold_s`. Object boxes are already normalised to display space.
-6. **Aliases.** Drain `post_alias` into `ctx.renames`; presence applies them.
-7. **Run analysers in order.** Each one runs under its own `ErrorBudget`.
+4. **Wall time.** For a live source: `time.time() - max(0, engine.clock() - res.ts)`. For a file: `time.time()`, with `media_pos` placed in `data` where relevant.
+5. **Build `people`** once with `build_people(res.views, W, H)`. This is pure and tested.
+6. **Attach scene data.** `objects` and `placement` come from `scene.latest` / `scene.placement`, used only when `src_id == id(res.src)` and the age is at most `scene_hold_s`. Object boxes are already normalised to display space.
+7. **Aliases.** Drain `post_alias` into `ctx.renames`; presence applies them.
+8. **Run analysers in order.** Each one runs under its own `ErrorBudget`.
 
 The target cost is under 1 ms per step with 6 people, 10 places and 5 behaviours (`tools/bench_events.py`).
 
@@ -706,8 +716,11 @@ class Placement:                                                   # landmarks m
 def scene_vocab_list(cfg) -> list[str]     # ordered unique: scene_vocab + landmark_classes + holding_classes
 def vocab_hash(names) -> str               # sha1("\n".join(names))[:8]
 def place_scene_key(cam) -> str
-    # local camera: "cam-" + slug(cam.name) (device name, falls back to the index)
-    # stream:      "net-" + sha1(host + path of the source with userinfo and query stripped)[:10]
+    # local camera: "cam-" + slug(cam.name) (device name, falls back to the index). Known limit, kept on purpose
+    #              (changing it would orphan existing places files): two identical USB cameras share one key.
+    # stream:      "net-" + sha1(host + path + sorted non-secret query)[:10]   (AMENDED: userinfo, secret params
+    #              (redact.is_secret_param) and ${VAR} / *** values dropped, so ?channel=N NVR channels get
+    #              separate places files; never raises)
     # file:        "file-" + sha1(normcase(abspath))[:10]
     # (NOT camera.scene_key, which is "live" for every camera and stream)
 ```
@@ -1226,6 +1239,10 @@ class Services:
     bus; store; ring; rules; notify; places; scene; feed; health; http; untap; mode
     def stop(self) -> None      # order: feed.close (flush lefts/ends) -> feed, scene, http, health, notify,
                                 # emit service_stopping, bus.stop (drain + flush + close sinks), store.close, untap
+                                # (amended: feed.close() stops the feed thread BEFORE it flushes, so
+                                # "feed.close -> feed" is safe and a later feed.stop() is a no-op; the
+                                # VocabRebuilder is stopped with the scene worker: stop() kills a running
+                                # embed / export child, then join())
     def on_setting(self, key, value)   # live: scene_enable -> scene.set_enabled; http_enable -> start/stop http;
                                        # notify_dry_run -> dispatcher flag; others need a restart (documented in the GUI)
 def attach_services(engine, cfg, mode: str) -> Services   # mode: "headless" | "gui" | "display"
@@ -1640,7 +1657,7 @@ YOLOE classes are just prompt embeddings (`YOLOE.set_classes(names, embeddings)`
 - HTTP (WP8): `GET /api/vocab` (read-only list + state) and objects drawn in the annotated MJPEG when `show_objects`.
 
 ### 19.5 Config additions (WP0)
-`vocab_path = data/vocab/vocab.json`, `scene_vocab_on`, `vocab_max = 64`, `vocab_rebuild_debounce_s = 3.0`, `vocab_embed_device = "cpu"`, `vp_min_box_px = 16`, `show_objects = True`, `object_near_person = 0.6`. `scene_vocab` default becomes the longer catalog above. `scene_vocab_list(cfg)` in types.py is kept for setup-time catalog precompute; the runtime active set comes from VocabStore.
+`vocab_path = data/vocab/vocab.json`, `scene_vocab_on`, `vocab_max = 64`, `vocab_cache_keep = 4` (amended: old vocabulary exports kept on disk), `vocab_rebuild_debounce_s = 3.0`, `vocab_embed_device = "cpu"`, `vp_min_box_px = 16`, `show_objects = True`, `object_near_person = 0.6`. `scene_vocab` default becomes the longer catalog above. `scene_vocab_list(cfg)` in types.py is kept for setup-time catalog precompute; the runtime active set comes from VocabStore.
 
 ### 19.6 Tests (CPU, synthetic) — tests/test_vocab.py
 VocabStore round-trip/.bak/validation/dedupe/required-classes forced on; active order + hash stability (same set → same hash; enabling a class or adding an example changes it); mean-embedding normalisation; VocabRebuilder with an injected fake embedder/exporter: debounce collapses 5 rapid toggles into one build, mid-build request yields exactly one follow-up, failure keeps old detector + emits scene_vocab_failed; SceneWorker.reload hot-swap with fake detector factory (no gap in `latest`); per-class conf in decode; object events with near_person. A manual acceptance: real embed of one text term and one visual box on a test image, export, detect the same object on a shifted copy of the image.

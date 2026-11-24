@@ -786,7 +786,8 @@ class RuleEngine:
                 self._pending.clear()
                 return
             if t == "person_left_view" and ev.subject:
-                for k in [k for k in self._pending if k[1] == ev.subject]:
+                # an object timer's subject is only whoever was nearest when it appeared: the object outlives them
+                for k in [k for k, p in self._pending.items() if k[1] == ev.subject and not _object_pair(p.ev.type)]:
                     del self._pending[k]
                 return
             if t == "identity_merged":
@@ -799,7 +800,10 @@ class RuleEngine:
                 end = EVENT_TYPES.get(p.ev.type)
                 if end is None or end.ends != t:
                     continue
-                if k[1] != (ev.subject or "") or k[2] != (ev.what or ""):
+                if k[2] != (ev.what or ""):
+                    continue
+                # object_* pairs on (what, place): the nearby person differs between appear and gone (or is absent)
+                if not _object_pair(p.ev.type) and k[1] != (ev.subject or ""):
                     continue
                 if ev.place is not None and k[3] != ev.place:
                     continue
@@ -976,6 +980,11 @@ class RuleEngine:
 def _event_text(ev: Event) -> str:
     from .model import render_title
     return render_title(ev)
+
+
+def _object_pair(typ: str) -> bool:
+    """Object lifecycle timers (object_appeared ... object_gone) pair on what/place, not on the nearby person."""
+    return str(typ).startswith("object_")
 
 
 def _id_key(v) -> str:

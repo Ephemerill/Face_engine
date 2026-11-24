@@ -19,6 +19,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Generic, TypeVar
 
+from .redact import mask_text
+
 log = logging.getLogger("faceengine.plugins")
 
 T = TypeVar("T")
@@ -265,11 +267,14 @@ class ErrorBudget:
     def _failed(self, e: Exception) -> None:
         self.errors += 1
         self.total += 1
-        self.last_error = f"{type(e).__name__}: {e}"[:300]
+        # masked before it is cut, so a cut-off secret cannot slip through (last_error reaches events / the GUI);
+        # the traceback below goes through the log's RedactingFormatter, which masks it the same way
+        self.last_error = mask_text(f"{type(e).__name__}: {e}")[:300]
         now = self.clock()
         if self.total <= 3 or now - self._last_log >= 60.0:
             self._last_log = now
-            log.exception("plugin %s failed (%d in a row, %d total)", self.name, self.errors, self.total)
+            log.error("plugin %s failed (%d in a row, %d total): %s", self.name, self.errors, self.total,
+                      self.last_error, exc_info=e)
         if self.errors >= self.max_errors:
             self.disabled = True
             log.error("plugin %s disabled after %d consecutive errors (last: %s)", self.name, self.errors,

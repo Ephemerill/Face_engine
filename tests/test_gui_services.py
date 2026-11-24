@@ -583,6 +583,66 @@ def test_scene_objects_and_staleness():
             svc.stop()
 
 
+def test_still_detections_match_the_still_and_source_switch_drops_it():
+    with _Tmp() as t:
+        sb, br, svc, eng = _rig(t)
+        try:
+            # the scene analysed an older frame: the still is frozen on THAT frame, with its detections
+            analysed = mk_res(0.5, [], wh=(640, 360), frame=textured(7, (640, 360)))
+            analysed.src = eng.camera
+            objs = (SceneObject("cup", 0.8, [0.1, 0.2, 0.2, 0.3]),)
+            lat = SceneResult(id(eng.camera), int(analysed.idx), 0.5, time.time(), (640, 360), objs, 12.0)
+            svc.scene.latest_pair = lambda: (lat, analysed)
+            sb.captureStill()
+            assert np.array_equal(sb._still.frame, analysed.frame)
+            assert [r["key"] for r in sb.stillObjectsModel.items()] == ["cup#0"]
+            # an old pass (or none): the newest frame, and no detections drawn on it
+            lat_old = SceneResult(id(eng.camera), int(analysed.idx), 0.5, time.time() - 60, (640, 360), objs, 12.0)
+            svc.scene.latest_pair = lambda: (lat_old, analysed)
+            sb.captureStill()
+            assert np.array_equal(sb._still.frame, eng.result.frame) and sb.stillObjectsModel.count == 0
+            sb.refreshStill(120)                                          # fresh: kept
+            v = sb.state["stillVersion"]
+            sb.refreshStill(120)
+            assert sb.state["stillVersion"] == v
+            sb._still.wall -= 600                                         # re-opened after a long gap: recaptured
+            sb.refreshStill(120)
+            sb.tick()
+            assert sb.state["stillVersion"] == v + 1
+            # a source switch drops the previous camera's still
+            eng.switch(FakeCam(wh=(640, 360)))
+            sb.tick()
+            assert sb._still is None and sb.state["hasStill"] is False
+        finally:
+            sb.shutdown()
+            svc.stop()
+
+
+def test_vocab_conf_slot_and_no_rebuilder_state():
+    with _Tmp() as t:
+        sb, br, svc, _ = _rig(t)
+        try:
+            svc.rebuilder = None                                          # object detection off at start-up
+            sb.addVocabText("pizza box")
+            sb.tick()
+            w = sb.vocabWordsModel.items()[0]
+            assert w["stateKind"] == "off" and "Turn on object detection" in w["stateText"], w
+            assert any("turn on object detection" in x for x in br.texts())
+            sb.setVocabConf(w["key"], 0.5)
+            sb.tick()
+            assert sb.vocabWordsModel.items()[0]["conf"] == 0.5
+            assert svc.vocab.conf_for("pizza box") == 0.5
+            sb.setVocabConf(w["key"], 0.0)                                # back to the global setting
+            sb.tick()
+            assert sb.vocabWordsModel.items()[0]["conf"] == 0.0 and svc.vocab.conf_for("pizza box") is None
+            sb.setVocabConf(w["key"], 1.5)                                # out of range: a toast, unchanged
+            sb.tick()
+            assert any("between 0.01 and 0.99" in x for x in br.texts())
+        finally:
+            sb.shutdown()
+            svc.stop()
+
+
 # ---------------------------------------------------------------------------------------------- board / plugins
 def test_board_state_health_and_plugins():
     import faceengine.behaviours  # noqa: F401  (registers the built-ins)

@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from ..config import ROOT, Config
-from ..redact import RedactingFormatter, mask_text
+from ..redact import RedactingFormatter, mask_argv, mask_text
 
 log = logging.getLogger("faceengine.supervisor")
 
@@ -201,7 +201,7 @@ class Supervisor:
         flags = CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
         kw = {"start_new_session": True} if sys.platform != "win32" else {}
         self.spawns += 1
-        log.info("starting child #%d: %s", self.spawns, mask_text(subprocess.list2cmdline(self.cmd)))
+        log.info("starting child #%d: %s", self.spawns, subprocess.list2cmdline(mask_argv(self.cmd)))
         return subprocess.Popen(self.cmd, cwd=str(ROOT), creationflags=flags, **kw)
 
     def _break(self, proc: subprocess.Popen) -> None:

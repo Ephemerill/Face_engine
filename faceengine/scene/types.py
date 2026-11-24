@@ -189,8 +189,15 @@ class StaticVocab:
 
 
 def vocab_entry(vocab, name: str) -> dict | None:
-    """The vocabulary entry dict for a class name, if the source exposes `entries()` (VocabStore does; the
-    VocabSource protocol does not require it). Never raises."""
+    """The vocabulary entry dict for a class name, if the source exposes `entry_for(name)` (VocabStore: O(1)) or
+    `entries()` (the VocabSource protocol requires neither). Never raises."""
+    ef = getattr(vocab, "entry_for", None)
+    if ef is not None:
+        try:
+            e = ef(name)
+            return e if isinstance(e, dict) else None
+        except Exception:
+            return None
     fn = getattr(vocab, "entries", None)
     if fn is None:
         return None
