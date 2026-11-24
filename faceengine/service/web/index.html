@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Face Engine</title>
+<style>
+  :root {
+    --bg: #f5f5f7; --panel: #ffffff; --line: #e3e3e8; --text: #1d1d1f; --muted: #6e6e73; --faint: #a1a1a6;
+    --accent: #0a84ff; --ok: #1f9d55; --warn: #c27c0e; --bad: #d70015;
+    --c-presence: #0a84ff; --c-identity: #8e44ad; --c-place: #e67e22; --c-behaviour: #16a085;
+    --c-scene: #2e8b57; --c-health: #c0392b; --c-service: #7f8c8d; --c-rules: #b7950b;
+    --radius: 12px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #111113; --panel: #1c1c1f; --line: #2c2c31; --text: #f2f2f4; --muted: #a0a0a8; --faint: #6c6c74;
+      --accent: #409cff; --ok: #34c77b; --warn: #f0a83a; --bad: #ff5c5c;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.4 -apple-system, "Segoe UI", Inter, Roboto, "Helvetica Neue", Arial, sans-serif; }
+  header { display: flex; align-items: center; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--line);
+    background: var(--panel); position: sticky; top: 0; z-index: 2; }
+  header h1 { font-size: 16px; font-weight: 600; margin: 0; }
+  header .spacer { flex: 1; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px;
+    font-size: 12px; font-weight: 600; border: 1px solid var(--line); white-space: nowrap; }
+  .pill .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
+  .pill.ok .dot { background: var(--ok); } .pill.degraded .dot { background: var(--warn); }
+  .pill.failed .dot { background: var(--bad); }
+  .meta { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 16px; padding: 16px; max-width: 1500px;
+    margin: 0 auto; }
+  @media (max-width: 900px) { main { grid-template-columns: minmax(0, 1fr); } }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
+  .card h2 { font-size: 13px; font-weight: 600; margin: 0; padding: 10px 14px; border-bottom: 1px solid var(--line);
+    display: flex; align-items: center; gap: 8px; }
+  .card h2 .count { color: var(--muted); font-weight: 500; margin-left: auto; font-size: 12px; }
+  .stage { position: relative; background: #000; aspect-ratio: 16 / 9; display: flex; align-items: center;
+    justify-content: center; }
+  .stage img { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .stage .msg { position: absolute; color: #ddd; font-size: 13px; }
+  .col { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+  #feed { list-style: none; margin: 0; padding: 0; max-height: 520px; overflow-y: auto; }
+  #feed li { display: flex; gap: 10px; padding: 8px 14px; border-bottom: 1px solid var(--line); align-items: flex-start; }
+  #feed li:last-child { border-bottom: 0; }
+  #feed .tile { flex: none; width: 8px; height: 8px; border-radius: 50%; margin-top: 6px; background: var(--faint); }
+  #feed .body { min-width: 0; flex: 1; }
+  #feed .title { font-size: 13px; overflow-wrap: anywhere; }
+  #feed .sub { font-size: 11px; color: var(--muted); }
+  #feed li.notice .title, #feed li.warn .title { font-weight: 600; }
+  #feed li.warn .title { color: var(--bad); }
+  .empty { color: var(--muted); padding: 14px; font-size: 13px; }
+  .boards { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 0; }
+  .board { padding: 10px 14px; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+  .board h3 { margin: 0 0 6px; font-size: 12px; color: var(--muted); font-weight: 600; text-transform: capitalize; }
+  .board ol { margin: 0; padding-left: 18px; font-size: 13px; }
+  .board .v { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 12px 14px; }
+  .chip { font-size: 12px; padding: 2px 9px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+  .chip.custom { color: var(--text); border-color: var(--accent); }
+  .kv { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; padding: 12px 14px; font-size: 12px; }
+  .kv dt { color: var(--muted); } .kv dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .reasons { padding: 0 14px 12px; color: var(--warn); font-size: 12px; }
+  .reasons:empty { display: none; }
+  footer { color: var(--faint); font-size: 11px; text-align: center; padding: 8px 16px 20px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Face Engine</h1>
+  <span id="health" class="pill"><span class="dot"></span><span id="health-text">connecting</span></span>
+  <span class="spacer"></span>
+  <span id="meta" class="meta"></span>
+</header>
+<main>
+  <div class="col">
+    <section class="card">
+      <div class="stage">
+        <img id="video" alt="Live view">
+        <span id="video-msg" class="msg">Connecting to the camera view</span>
+      </div>
+    </section>
+    <section class="card">
+      <h2>Today <span id="day" class="count"></span></h2>
+      <div id="boards" class="boards"><div class="empty">Nothing recorded yet today.</div></div>
+    </section>
+    <section class="card">
+      <h2>Looking for <span id="vocab-state" class="count"></span></h2>
+      <div id="vocab" class="chips"><span class="empty">Object detection is off.</span></div>
+    </section>
+  </div>
+  <div class="col">
+    <section class="card">
+      <h2>Events <span id="feed-count" class="count"></span></h2>
+      <ul id="feed"><li class="empty">Waiting for events</li></ul>
+    </section>
+    <section class="card">
+      <h2>Health</h2>
+      <dl id="kv" class="kv"></dl>
+      <div id="reasons" class="reasons"></div>
+    </section>
+  </div>
+</main>
+<footer>Read-only viewer. Video and events stay on this machine unless you expose the port.</footer>
+<script>
+(() => {
+  "use strict";
+  const token = new URLSearchParams(location.search).get("token") || "";
+  const withToken = (path, extra) => {
+    const q = new URLSearchParams(extra || {});
+    if (token) q.set("token", token);
+    const s = q.toString();
+    return s ? path + (path.includes("?") ? "&" : "?") + s : path;
+  };
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g,
+    (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+  const getJSON = async (path, params) => {
+    const r = await fetch(withToken(path, params), {cache: "no-store"});
+    const body = await r.json().catch(() => ({}));
+    return {status: r.status, body};
+  };
+  const timeOf = (wall) => wall ? new Date(wall * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit",
+    second: "2-digit"}) : "";
+
+  // ---------------------------------------------------------------- video
+  const img = $("video"), vmsg = $("video-msg");
+  let retry = null;
+  function connectVideo() {
+    clearTimeout(retry);
+    img.src = withToken("stream.mjpg", {t: Date.now()});
+  }
+  img.addEventListener("load", () => { vmsg.style.display = "none"; });
+  img.addEventListener("error", () => {
+    vmsg.style.display = ""; vmsg.textContent = "Camera view unavailable. Retrying...";
+    retry = setTimeout(connectVideo, 3000);
+  });
+  connectVideo();
+
+  // ---------------------------------------------------------------- events (SSE)
+  const feed = $("feed"), MAX_ROWS = 200;
+  let rows = 0, lastSeq = 0, lastRun = "";
+  function addEvent(ev) {
+    if (rows === 0) feed.innerHTML = "";
+    const li = document.createElement("li");
+    li.className = ev.level || "info";
+    const cat = ev.category || "";
+    const sub = [timeOf(ev.wall), ev.place_name, cat].filter(Boolean).map(esc).join(" · ");
+    li.innerHTML = `<span class="tile" style="background:var(--c-${esc(cat)}, var(--faint))"></span>` +
+      `<div class="body"><div class="title">${esc(ev.title || ev.type)}</div><div class="sub">${sub}</div></div>`;
+    feed.insertBefore(li, feed.firstChild);
+    rows++;
+    while (feed.children.length > MAX_ROWS) feed.removeChild(feed.lastChild);
+    $("feed-count").textContent = rows > MAX_ROWS ? `newest ${MAX_ROWS}` : String(rows);
+  }
+  async function primeEvents() {
+    try {
+      const {status, body} = await getJSON("api/events", {limit: 50});
+      if (status === 200) {
+        (body.events || []).filter((e) => e.level !== "debug").forEach(addEvent);
+        lastSeq = body.last_seq || 0;
+        lastRun = body.run || "";
+      }
+    } catch (e) { /* the stream below retries on its own */ }
+  }
+  function connectEvents() {
+    if (!window.EventSource) return;
+    // plain=1: every event arrives as an unnamed "message" (EventSource only delivers named events it was told
+    // about, and plugins add types); the type is in the JSON. Last-Event-ID resumes after a reconnect.
+    const es = new EventSource(withToken("events", {plain: 1, since: lastSeq}));
+    es.onmessage = (m) => {
+      try {
+        const ev = JSON.parse(m.data);
+        if (ev.run && lastRun && ev.run !== lastRun) lastSeq = 0;      // the service restarted: seq restarts
+        if (ev.run) lastRun = ev.run;
+        if (ev.seq && ev.seq <= lastSeq) return;
+        lastSeq = Math.max(lastSeq, ev.seq || 0);
+        addEvent(ev);
+      } catch (e) { /* ignore a bad line */ }
+    };
+    es.onopen = () => { $("feed-count").textContent = rows ? String(rows) : ""; };
+    es.onerror = () => { $("feed-count").textContent = "reconnecting"; };
+  }
+  primeEvents().then(connectEvents);
+
+  // ---------------------------------------------------------------- health
+  function setPill(state, reasons) {
+    const p = $("health");
+    p.className = "pill " + (state || "");
+    $("health-text").textContent = state || "offline";
+    p.title = (reasons || []).join("\n");
+  }
+  function kv(pairs) {
+    $("kv").innerHTML = pairs.filter((p) => p[1] !== undefined && p[1] !== null && p[1] !== "")
+      .map(([k, v]) => `<dt>${esc(k)}</dt><dd title="${esc(v)}">${esc(v)}</dd>`).join("");
+  }
+  async function pollHealth() {
+    try {
+      const {status, body} = await getJSON("api/health");
+      if (status !== 200) { setPill(status === 401 ? "unauthorized" : "offline", [body.error || ""]); return; }
+      setPill(body.state, body.reasons);
+      $("reasons").textContent = (body.reasons || []).join(" · ");
+      const cam = body.camera || {}, pipe = body.pipeline || {}, sc = body.scene || {}, q = body.queues || {};
+      const vram = body.vram_mb ? `${body.vram_mb.used} / ${body.vram_mb.total} MB` : "";
+      $("meta").textContent = [cam.name, cam.width && cam.height ? `${cam.width}x${cam.height}` : ""]
+        .filter(Boolean).join(" · ");
+      kv([["Camera", cam.stalled ? `stalled ${Math.round(cam.stall_s || 0)} s` : `${(cam.fps || 0).toFixed(1)} fps`],
+          ["Pipeline", `${(pipe.fps || 0).toFixed(1)} fps · ${(pipe.frame_ms || 0).toFixed(0)} ms`],
+          ["Latency", pipe.latency_ms != null ? `${Math.round(pipe.latency_ms)} ms` : ""],
+          ["Reconnects", cam.reconnects], ["Stalls", cam.stalls],
+          ["Objects", sc.state ? `${sc.state}${sc.device ? " · " + sc.device : ""}` : ""],
+          ["Events", q.events_seq != null ? `${q.events_seq} (${q.events_dropped || 0} dropped)` : ""],
+          ["VRAM", vram], ["Uptime", body.uptime_s != null ? fmtDur(body.uptime_s) : ""]]);
+    } catch (e) { setPill("offline", ["the service is not reachable"]); }
+  }
+  function fmtDur(s) {
+    s = Math.round(s);
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+    return h ? `${h} h ${m} min` : m ? `${m} min` : `${s} s`;
+  }
+  pollHealth(); setInterval(pollHealth, 2000);
+
+  // ---------------------------------------------------------------- boards
+  async function pollBoards() {
+    try {
+      const {status, body} = await getJSON("api/stats");
+      if (status !== 200) return;
+      $("day").textContent = body.day || "";
+      const boards = body.boards || {};
+      const names = Object.keys(boards);
+      if (!names.length) { $("boards").innerHTML = '<div class="empty">Nothing recorded yet today.</div>'; return; }
+      $("boards").innerHTML = names.map((n) => `<div class="board"><h3>${esc(n.replace(/_/g, " "))}</h3><ol>` +
+        boards[n].map((r) => `<li>${esc(r.name)} <span class="v">${esc(fmtVal(r.value, r.unit))}</span></li>`)
+          .join("") + "</ol></div>").join("");
+    } catch (e) { /* keep the last boards */ }
+  }
+  function fmtVal(v, unit) {
+    if (!unit) return String(Math.round(v));
+    if (unit === "h") return `${Number(v).toFixed(1)} h`;
+    return `${Math.round(v)} ${unit}`;
+  }
+  pollBoards(); setInterval(pollBoards, 60000);
+
+  // ---------------------------------------------------------------- vocabulary
+  async function pollVocab() {
+    try {
+      const {status, body} = await getJSON("api/vocab");
+      if (status !== 200) return;
+      const active = new Set(body.active || []);
+      const entries = (body.entries || []).filter((e) => active.has(e.name));
+      const st = body.state || {}, sc = body.scene || {};
+      $("vocab-state").textContent = [st.state && st.state !== "idle" && st.state !== "ready" ? st.text || st.state : "",
+        sc.state === "ok" ? `${active.size} things · ${sc.device || ""}` : (sc.reason || sc.state || "")]
+        .filter(Boolean).join(" · ");
+      $("vocab").innerHTML = entries.length ? entries.map((e) =>
+        `<span class="chip ${e.kind !== "builtin" ? "custom" : ""}" title="${esc(e.kind)}">${esc(e.name)}</span>`)
+        .join("") : '<span class="empty">Nothing selected.</span>';
+    } catch (e) { /* keep the last list */ }
+  }
+  pollVocab(); setInterval(pollVocab, 15000);
+})();
+</script>
+</body>
+</html>
