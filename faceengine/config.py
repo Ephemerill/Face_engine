@@ -150,6 +150,139 @@ class Config:
     show_faces: bool = True            # GUI: draw face boxes inside person boxes
     show_unknown: bool = True          # GUI: draw boxes for unidentified people
 
+    # ================================================================== extensions (docs/EXTENSIONS_SPEC.md §12)
+    # Scalars only; lists are comma strings read with `cfg.list(key)`.
+    # ---------------- events ----------------
+    events_enable: bool = True             # event layer (feed, bus, sinks, rules)
+    events_hz: float = 10.0                # analysis rate cap (newest frame only); 0 = every frame
+    events_dir: str = str(ROOT / "data" / "events")
+    events_jsonl: bool = True
+    events_max_mb: int = 50
+    events_keep_days: int = 90
+    events_stdout: bool = False            # one line per event on stdout (service mode)
+    events_db: str = str(ROOT / "data" / "events.db")
+    events_queue: int = 2048               # bus queue; drop-oldest when full
+    events_ring: int = 1000                # replay buffer for SSE / GUI
+    analysers: str = "all"                 # presence,zones,behaviours (registry spec, "all,-x")
+    plugin_dir: str = str(ROOT / "plugins")
+    plugin_opts: str = ""                  # "plugin.key=value;..." for drop-in plugins
+    plugin_max_errors: int = 20            # consecutive errors before a plugin is disabled
+    plugin_budget_ms: float = 3.0          # per-plugin EMA cost before it is decimated
+    # ---------------- presence ----------------
+    presence_enter_n: int = 2
+    presence_enter_s: float = 0.4
+    presence_leave_s: float = 3.0          # clamped to >= subject_grace + 0.5
+    identity_settle_s: float = 1.5
+    presence_stall_flush_s: float = 30.0
+    # ---------------- source health / secrets ----------------
+    cam_open_timeout_ms: int = 8000        # stream open timeout (CAP_PROP_OPEN_TIMEOUT_MSEC); 0 = OpenCV default
+    cam_read_timeout_ms: int = 5000        # stream read timeout: a hung read becomes a failure
+    cam_reconnect_after_s: float = 2.0     # no frames for this long -> reconnect
+    cam_reconnect_max_s: float = 30.0      # reconnect backoff cap
+    secrets_env: str = str(ROOT / "data" / "secrets.env")   # KEY=VALUE for ${KEY} in sources
+    health_result_age_s: float = 10.0      # live source: no new result for this long = pipeline stalled
+    health_fps_low: float = 3.0            # below this pipeline fps = degraded
+    # ---------------- service / web ----------------
+    http_enable: bool = False
+    http_host: str = "127.0.0.1"           # non-loopback requires http_token (or env FACEENGINE_HTTP_TOKEN)
+    http_port: int = 8765
+    http_token: str = ""
+    http_max_streams: int = 3
+    web_fps: float = 5.0
+    web_width: int = 960
+    web_jpeg_q: int = 75
+    watchdog_s: float = 60.0               # service mode: unhealthy this long -> exit 3; 0 = off
+    cam_stall_fatal_s: float = 600.0       # a stall this long also counts as fatal (full restart)
+    service_retry_max_s: float = 60.0      # backoff cap for in-process engine.start() retries
+    shutdown_grace_s: float = 15.0         # then os._exit
+    heartbeat_path: str = str(ROOT / "data" / "run" / "heartbeat.json")
+    supervise_boot_s: float = 300.0        # first heartbeat may take this long (TRT builds)
+    supervise_hang_s: float = 60.0         # heartbeat older than this -> kill + restart
+    supervise_backoff_max_s: float = 120.0
+    supervise_healthy_s: float = 600.0     # uptime that resets the backoff
+    # ---------------- scene objects (open vocabulary) ----------------
+    scene_enable: bool = True
+    scene_model: str = "yoloe-26s-seg"
+    # the built-in catalog (Objects page "Common things"); what is detected is VocabStore.active() (§19.2)
+    scene_vocab: str = ("door,cell phone,cup,bottle,wine glass,couch,bed,chair,laptop,keyboard,mouse,remote,tv,"
+                        "book,bowl,refrigerator,microwave,dining table,backpack,handbag,umbrella,pizza,banana,"
+                        "potted plant,clock,cat,dog,game controller,headphones,guitar")
+    # catalog entries enabled by default (entries absent from vocab.json fall back to this)
+    scene_vocab_on: str = "door,cell phone,cup,bottle,couch,bed,laptop,remote,tv,refrigerator"
+    scene_conf: float = 0.25
+    scene_hz: float = 1.0                  # with people in view
+    scene_idle_hz: float = 0.2             # empty room
+    scene_min_hz: float = 0.2              # governor floor
+    scene_imgsz: int = 640                 # long side of the detector input
+    dev_scene: str = "trt:0,ov:GPU.0,ov:CPU"
+    scene_build_live: bool = False         # allow a TensorRT build while running (4 GB GPU: off)
+    scene_budget_ms: float = 2.0           # allowed rise of pipeline frame ms before throttling
+    scene_hold_s: float = 2.5              # max age of detections used by analysers
+    scene_event_classes: str = ""          # object_appeared / object_gone for these classes
+    # ---------------- vocabulary (editable objects: toggles, custom words, drag-a-box prompts; §19) -------------
+    vocab_path: str = str(ROOT / "data" / "vocab" / "vocab.json")
+    vocab_max: int = 64                    # max active classes
+    vocab_rebuild_debounce_s: float = 3.0  # quiet time after the last edit before the detector is rebuilt
+    vocab_embed_device: str = "cpu"        # embedding subprocess device: cpu | cuda (cpu protects the 4 GB card)
+    vp_min_box_px: int = 16                # visual prompt: min box side on the still (px)
+    show_objects: bool = True              # GUI / web: draw detected objects on Live
+    object_near_person: float = 0.6        # object events: "near" = centre within this many body heights
+    # ---------------- places (landmarks / zones / doors) ----------------
+    places_dir: str = str(ROOT / "data" / "places")
+    landmark_classes: str = "door,refrigerator,couch,bed,tv"
+    align_check_s: float = 2.0
+    align_full_s: float = 60.0
+    align_diff: float = 12.0
+    align_width: int = 640
+    align_features: int = 1500
+    align_min_inliers: int = 40
+    align_shift: float = 0.01
+    align_confirm: int = 2
+    align_fail_n: int = 3
+    align_auto_redetect: bool = True
+    zone_enter_s: float = 0.7
+    zone_leave_s: float = 2.0
+    zone_margin: float = 0.01
+    zone_dwell_s: float = 0.0              # default dwell for zones without dwell_s; 0 = off
+    dwell_repeat_s: float = 0.0
+    door_margin: float = 0.03
+    door_confirm_n: int = 2
+    door_cooldown_s: float = 3.0
+    door_edge_s: float = 1.5
+    show_zones: bool = True                # GUI: draw places on Live
+    # ---------------- behaviours ----------------
+    behaviours: str = "all"
+    phone_min_s: float = 5.0
+    phone_gap_s: float = 3.0
+    phone_pitch: float = 0.08
+    phone_pitch_sign: int = 1              # verify on footage; -1 flips the Face.pitch sign
+    phone_hand_r: float = 0.6              # x shoulder width
+    posture_hold_s: float = 2.0
+    lying_angle: float = 60.0
+    lying_min_s: float = 8.0
+    lying_gap_s: float = 3.0
+    sitting_knee_deg: float = 130.0
+    asleep_min_s: float = 300.0
+    asleep_gap_s: float = 30.0
+    asleep_motion: float = 0.01
+    holding_classes: str = "cup,bottle,remote,book,laptop"
+    holding_min_s: float = 2.0
+    holding_gap_s: float = 2.0
+    # ---------------- rules / notifications / stats ----------------
+    rules_enable: bool = True
+    rules_path: str = str(ROOT / "data" / "rules.yaml")
+    notify_dry_run: bool = True            # every notification goes to the dry-run log notifier
+    notify_queue: int = 64
+    notify_max_per_min: int = 10
+    summary_time: str = "21:30"
+    stats_dangling_cap_s: float = 3600.0
+
+    def list(self, key: str) -> list[str]:
+        """A comma-string field as a list: split on commas, strip, drop empty entries."""
+        if key not in {x.name for x in fields(self)}:
+            raise KeyError(f"unknown config key '{key}'")
+        return [s.strip() for s in str(getattr(self, key)).split(",") if s.strip()]
+
     def set(self, key: str, value: str):
         f = {x.name: x for x in fields(self)}
         if key not in f:
