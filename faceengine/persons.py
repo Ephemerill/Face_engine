@@ -41,8 +41,16 @@ def export_onnx(name: str, w: int, h: int):
             return out
         from ultralytics import YOLO
         pt = MODELS / f"{name}.pt"
+        if not pt.exists() and name.startswith("yolo26") and name.endswith("-pose"):
+            # an official size picked in Settings -> Body detector: fetch it (once) straight into models/
+            from ultralytics.utils.downloads import attempt_download_asset
+            log.info("downloading %s.pt", name)
+            try:
+                attempt_download_asset(str(pt))
+            except Exception as e:
+                log.warning("could not download %s.pt: %s", name, str(e).splitlines()[0][:160] if str(e) else e)
         if not pt.exists():
-            raise FileNotFoundError(f"{pt} (run setup_models.py)")
+            raise FileNotFoundError(f"{pt} (run setup_models.py --yolo {name})")
         out.parent.mkdir(parents=True, exist_ok=True)
         work = out.with_suffix(".pt")
         shutil.copy(pt, work)

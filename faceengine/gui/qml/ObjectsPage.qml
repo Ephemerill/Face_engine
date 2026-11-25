@@ -382,6 +382,125 @@ Item {
                 width: 290
                 spacing: 12
 
+                // ------------------------------------------------ detection on/off + how often
+                Rectangle {
+                    id: rateCard
+                    width: side.width
+                    height: rateCol.implicitHeight + 20
+                    radius: 10
+                    color: Theme.group
+                    readonly property var rates: [0.2, 0.33, 0.5, 1, 2, 3, 5]
+                    readonly property bool on: backend.settings.scene_enable === true
+                    property int preview: -1                       // slider position while dragging
+                    function nearest(hz) {
+                        var best = 0
+                        for (var i = 0; i < rates.length; i++)
+                            if (Math.abs(rates[i] - hz) < Math.abs(rates[best] - hz)) best = i
+                        return best
+                    }
+                    function rateText(hz) {
+                        if (!(hz > 0)) return "-"
+                        if (hz >= 0.95) return Math.abs(hz - 1) < 0.05 ? "Once a second" : (Math.round(hz * 10) / 10) + "× a second"
+                        var s = 1 / hz
+                        return "Every " + (s < 9.5 ? Math.round(s * 10) / 10 : Math.round(s)) + " s"
+                    }
+                    readonly property int current: nearest(backend.settings.scene_hz || 1)
+                    Column {
+                        id: rateCol
+                        x: 12; y: 10
+                        width: parent.width - 24
+                        spacing: 10
+                        Item {
+                            width: parent.width
+                            height: 22
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: "Object detection"
+                                font.family: Theme.font; font.pixelSize: 13; font.weight: Font.DemiBold
+                                color: Theme.text
+                            }
+                            MacSwitch {
+                                anchors.right: parent.right
+                                anchors.verticalCenter: parent.verticalCenter
+                                checked: rateCard.on
+                                onToggled: (v) => backend.setSetting("scene_enable", v)
+                            }
+                        }
+                        Text {
+                            visible: !rateCard.on
+                            width: parent.width
+                            wrapMode: Text.WordWrap
+                            text: "Off: no objects, doors or furniture are detected, and phone use and holding things can't be spotted. Faces and people are unaffected."
+                            font.family: Theme.font; font.pixelSize: 11
+                            color: Theme.secondary
+                        }
+                        Column {
+                            visible: rateCard.on
+                            width: parent.width
+                            spacing: 8
+                            Item {
+                                width: parent.width
+                                height: 16
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: "How often"
+                                    font.family: Theme.font; font.pixelSize: 12
+                                    color: Theme.text
+                                }
+                                Text {
+                                    anchors.right: parent.right
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: rateCard.rateText(rateCard.rates[rateCard.preview >= 0 ? rateCard.preview : rateCard.current])
+                                    font.family: Theme.font; font.pixelSize: 12; font.weight: Font.DemiBold
+                                    color: Theme.accent
+                                }
+                            }
+                            MacSlider {
+                                width: parent.width
+                                count: rateCard.rates.length
+                                index: rateCard.current
+                                onMoving: (i) => rateCard.preview = i
+                                onPicked: (i) => { rateCard.preview = -1; backend.setSetting("scene_hz", rateCard.rates[i]) }
+                            }
+                            Item {
+                                width: parent.width
+                                height: 12
+                                Text { text: "Slower, lighter"; font.family: Theme.font; font.pixelSize: 10; color: Theme.tertiary }
+                                Text { anchors.right: parent.right; text: "Faster, heavier"
+                                       font.family: Theme.font; font.pixelSize: 10; color: Theme.tertiary }
+                            }
+                            Rectangle { width: parent.width; height: 1; color: Theme.separator }
+                            Item {
+                                width: parent.width
+                                height: 22
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: "Keep video smooth"
+                                    font.family: Theme.font; font.pixelSize: 12
+                                    color: Theme.text
+                                }
+                                MacSwitch {
+                                    anchors.right: parent.right
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    checked: backend.settings.scene_governor !== false
+                                    onToggled: (v) => backend.setSetting("scene_governor", v)
+                                }
+                            }
+                            Text {
+                                width: parent.width
+                                wrapMode: Text.WordWrap
+                                text: backend.settings.scene_governor === false
+                                      ? "Runs at the chosen rate even if the video stutters."
+                                      : page.vs.slowed === true
+                                        ? "Slowed to " + rateCard.rateText(page.vs.hz).toLowerCase() + " right now so the video stays smooth. Turn this off to force the chosen rate."
+                                        : "Slows down by itself if detection makes the video stutter."
+                                font.family: Theme.font; font.pixelSize: 11
+                                color: page.vs.slowed === true && backend.settings.scene_governor !== false ? Theme.orange : Theme.secondary
+                            }
+                        }
+                    }
+                }
+
                 // ------------------------------------------------ status
                 Rectangle {
                     width: side.width

@@ -630,6 +630,9 @@ class Bridge(QObject):
                     show_zones=bool(getattr(c, "show_zones", True)), show_objects=bool(getattr(c, "show_objects", True)),
                     http_enable=bool(getattr(c, "http_enable", False)),
                     scene_enable=bool(getattr(c, "scene_enable", True)),
+                    scene_hz=float(getattr(c, "scene_hz", 1.0)),
+                    yolo_model=str(c.yolo_model), yolo_imgsz=int(c.yolo_imgsz),
+                    scene_governor=bool(getattr(c, "scene_governor", True)),
                     events_enable=bool(getattr(c, "events_enable", True)),
                     notify_dry_run=bool(getattr(c, "notify_dry_run", True)))
 
@@ -776,6 +779,8 @@ class Bridge(QObject):
             cameraName=e.camera.name, cameraRes=f"{e.camera.width} × {e.camera.height}",
             detInput="{} × {}".format(*e.facedet.input_size), switching=self._switching,
             detBuilding=bool(e.facedet.building or getattr(e.person, "building", False)),
+            bodyModel=str(getattr(e, "person_model", ("", 0))[0]),
+            bodySwap=dict(getattr(e, "person_swap", None) or {}),
             camQuality=e.curator.cam.summary(),
             curatorMs=round(e.curator.ms, 0), auditRunning=bool(e.audit_state.get("running")),
             auditDone=int(e.audit_state.get("done", 0)), auditTotal=int(e.audit_state.get("total", 0)),
@@ -964,6 +969,11 @@ class Bridge(QObject):
             self._apply_strictness()
         if key == "group_unknowns" and self.engine:
             self.engine.clusterer.wake.set()
+        if key in ("yolo_model", "yolo_imgsz") and self.engine:
+            try:
+                self.engine.set_person_model(self.cfg.yolo_model, self.cfg.yolo_imgsz)
+            except Exception:
+                log.exception("body detector switch failed")
         if key == "mirror" and self.engine:
             self.engine.camera.mirror = bool(value) and self.engine.camera.source.isdigit()
         target = self._switch_target if self._switching else (self.engine.camera.source if self.engine else "")

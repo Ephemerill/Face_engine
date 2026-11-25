@@ -26,7 +26,7 @@ class Config:
     dev_reid: str = "ov:GPU.0,ov:NPU,trt:0,ov:CPU"
 
     # ---------------- person detection / tracking (YOLO26-pose) ----------------
-    yolo_model: str = "yolo26m-pose"   # models/<name>.engine (TensorRT) or .pt fallback
+    yolo_model: str = "yolo26l-pose"   # Settings -> Body detector: yolo26m (Fast) | yolo26l (Accurate) | yolo26x (Max)
     yolo_imgsz: int = 640              # long side; the short side follows the camera's aspect
     yolo_native: bool = True           # direct TensorRT path (persons.py); False = Ultralytics predictor
     person_conf: float = 0.30
@@ -213,6 +213,7 @@ class Config:
     scene_hz: float = 1.0                  # with people in view
     scene_idle_hz: float = 0.2             # empty room
     scene_min_hz: float = 0.2              # governor floor
+    scene_governor: bool = True            # slow detection down when it makes the video stutter (Objects page)
     scene_imgsz: int = 640                 # long side of the detector input
     dev_scene: str = "trt:0,ov:GPU.0,ov:CPU"
     scene_build_live: bool = False         # allow a TensorRT build while running (4 GB GPU: off)

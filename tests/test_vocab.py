@@ -975,7 +975,7 @@ def test_rebuilder_thread_runs_and_stops():
             while len(exp.calls) < 1 and time.time() < t_end:
                 time.sleep(0.02)
             s.set_enabled("chair", True)
-            while len(exp.calls) < 2 and time.time() < t_end:
+            while (len(exp.calls) < 2 or rl.n < 2) and time.time() < t_end:    # reload follows the export
                 time.sleep(0.02)
             assert len(exp.calls) == 2 and rl.n == 2 and rb.name == "vocab" and rb.daemon
         finally:

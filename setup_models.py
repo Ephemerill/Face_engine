@@ -1,7 +1,7 @@
 """Download, convert and compile every model the engine needs.
 
-    python setup_models.py               # everything (default YOLO: yolo26m-pose)
-    python setup_models.py --yolo yolo26l-pose
+    python setup_models.py               # everything (default YOLO: Config().yolo_model, yolo26l-pose)
+    python setup_models.py --yolo yolo26x-pose                   # another body detector size
     python setup_models.py --skip-yolo --yoloe yoloe-26n-seg     # smaller scene detector
     python setup_models.py --skip-yoloe                          # no scene (object) detector
 
@@ -338,7 +338,8 @@ def get_yoloe(model: str, vocab: list[str], size: tuple[int, int], build_trt: bo
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--yolo", default="yolo26m-pose", help="yolo26{n,s,m,l,x}-pose")
+    from faceengine.config import Config as _Cfg
+    ap.add_argument("--yolo", default=_Cfg().yolo_model, help="yolo26{n,s,m,l,x}-pose (default: the configured one)")
     ap.add_argument("--imgsz", type=int, default=640)
     ap.add_argument("--skip-yolo", action="store_true")
     ap.add_argument("--yoloe", default=None, help="scene detector (default: Config().scene_model)")

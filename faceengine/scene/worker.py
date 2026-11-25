@@ -141,12 +141,33 @@ class SceneWorker(threading.Thread):
 
     # ------------------------------------------------------------------ rates
     @property
+    def target_hz(self) -> float:
+        """The rate the user asked for (Objects page slider), clamped to something sane."""
+        return max(0.05, min(10.0, float(self.cfg.scene_hz)))
+
+    @property
     def base_hz(self) -> float:
-        return float(self.cfg.scene_hz if self._has_people else self.cfg.scene_idle_hz)
+        # an empty room never runs faster than the people-in-view rate the user chose
+        return self.target_hz if self._has_people else min(float(self.cfg.scene_idle_hz), self.target_hz)
+
+    @property
+    def governed(self) -> bool:
+        return bool(getattr(self.cfg, "scene_governor", True))
 
     @property
     def hz_eff(self) -> float:
+        if not self.governed:
+            return max(1e-3, self.base_hz)
         return max(1e-3, min(self.base_hz, self._gov_cap))
+
+    def set_rate(self) -> None:
+        """The rate setting (or the smoothing switch) changed: start again from the new rate. With smoothing on, the
+        governor may slow it down again if the video stutters."""
+        self._gov_cap = self.target_hz
+        self._gov_calm_since = None
+        self._last_detect = -math.inf                         # apply at once instead of after the old interval
+        log.info("object detection rate %.2f Hz (keep video smooth: %s)", self.target_hz,
+                 "on" if self.governed else "off")
 
     # ------------------------------------------------------------------ control
     def set_enabled(self, on: bool) -> None:
@@ -525,8 +546,10 @@ class SceneWorker(threading.Thread):
         if after is None:
             return
         self.budget_delta_ms = 0.8 * self.budget_delta_ms + 0.2 * (float(after) - pend[1])
+        if not self.governed:                                  # measured (shown in health), but not acted on
+            return
         budget = float(self.cfg.scene_budget_ms)
-        top = float(self.cfg.scene_hz)
+        top = self.target_hz
         floor = min(float(self.cfg.scene_min_hz), top)
         if self.budget_delta_ms > budget:
             # halve the governor's own cap (not min(base, cap)): an over-budget sample while the room is idle
@@ -678,6 +701,7 @@ class SceneWorker(threading.Thread):
                 "device": str(getattr(det, "device", "")) if det is not None else "",
                 "classes": len(getattr(det, "names", []) or []) if det is not None else 0,
                 "stale_vocab": bool(getattr(det, "stale", False)), "hz_eff": round(self.hz_eff, 3),
+                "hz_target": round(self.base_hz, 3), "governed": self.governed,
                 "ms": round(self.ms, 2), "budget_delta_ms": round(self.budget_delta_ms, 2), "passes": self.passes,
                 "errors": self.errors, "aligner": getattr(self.aligner, "state", None)}
 

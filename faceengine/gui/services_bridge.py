@@ -1290,14 +1290,17 @@ class ServicesBridge(QObject):
         sc = getattr(s, "scene", None)
         if sc is None:
             return {"state": "off", "reason": "object detection is off", "device": "", "deviceLabel": "", "hz": 0.0,
-                    "progress": "", "classes": 0}
+                    "targetHz": 0.0, "slowed": False, "progress": "", "classes": 0}
         try:
             h = dict(sc.health())
         except Exception:
             h = {"state": str(getattr(sc, "state", "?")), "reason": str(getattr(sc, "reason", ""))}
         dev = str(h.get("device") or "")
+        hz = round(float(h.get("hz_eff") or 0.0), 2)
+        target = round(float(h.get("hz_target") or hz), 2)
         return {"state": str(h.get("state", "?")), "reason": str(h.get("reason") or ""), "device": dev,
-                "deviceLabel": device_label(dev), "hz": round(float(h.get("hz_eff") or 0.0), 2),
+                "deviceLabel": device_label(dev), "hz": hz, "targetHz": target,
+                "slowed": bool(h.get("governed", True)) and hz < target * 0.95,
                 "progress": str(h.get("progress") or ""), "classes": int(h.get("classes") or 0)}
 
     def _align_map(self, s) -> dict:
@@ -1396,7 +1399,9 @@ class ServicesBridge(QObject):
         words = str(rst.get("needs_setup") or "")
         d = {"ready": True, "state": state, "label": label, "detail": detail, "busy": state == "busy",
              "count": count, "device": sm.get("device", ""), "deviceLabel": sm.get("deviceLabel", ""),
-             "hz": sm.get("hz", 0.0), "elapsed": int(float(rst.get("elapsed_s") or 0.0)), "wordsSetup": words,
+             "hz": sm.get("hz", 0.0), "targetHz": sm.get("targetHz", 0.0), "slowed": bool(sm.get("slowed")),
+             "sceneState": sm.get("state", "off"),
+             "elapsed": int(float(rst.get("elapsed_s") or 0.0)), "wordsSetup": words,
              "command": command or words, "warning": str(rst.get("warning") or ""),
              "canOptimize": state == "ok" and rb is not None and "TensorRT" not in str(sm.get("deviceLabel")),
              "commonOn": self._common_on, "commonTotal": total, "enabledNow": on}

@@ -41,7 +41,8 @@ BUILTIN_MODULES = ("faceengine.events.sinks", "faceengine.events.notify", "facee
 PIPELINE_LOG_S = 2.0
 LOOP_S = 0.5
 DRAIN_WAIT_S = 1.0            # stop(): time the bus gets to deliver the feed's final events before notify stops
-LIVE_SETTINGS = ("scene_enable", "http_enable", "notify_dry_run", "show_objects", "show_zones")
+LIVE_SETTINGS = ("scene_enable", "scene_hz", "scene_governor", "http_enable", "notify_dry_run", "show_objects",
+                 "show_zones")
 
 
 def load_builtins() -> None:
@@ -242,6 +243,10 @@ class Services:
                     self.scene.set_enabled(on)
                 elif on:
                     _step("scene", self.start_scene, self.errors)
+                return True
+            if key in ("scene_hz", "scene_governor"):
+                if self.scene is not None:
+                    self.scene.set_rate()             # cfg already holds the new value (Bridge.setSetting)
                 return True
             if key == "http_enable":
                 if _truthy(value):

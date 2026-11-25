@@ -124,6 +124,9 @@ class Engine:
         self.stop_at_eof = True           # run.py: a finished video file ends the run. The app keeps waiting.
         self.ended = False                # a file source reached its end
         self._switch_lock = threading.Lock()
+        self._person_next = None          # a body detector built in the background, installed between frames
+        self._person_lock = threading.Lock()
+        self.person_swap = dict(state="", model="", msg="")     # live body-model switch, for the UI
         self._load_models()
 
     def _load_models(self):
@@ -136,6 +139,7 @@ class Engine:
             f_emb = ex.submit(FaceEmbedder, cfg)
             f_reid = ex.submit(BodyReID, cfg) if cfg.use_reid else None
             self.person = f_person.result()
+            self.person_model = (cfg.yolo_model, int(cfg.yolo_imgsz))      # what self.person runs
             self.facedet = f_det.result()
             self.embedder = f_emb.result()
             self.reid = f_reid.result() if f_reid else None
@@ -225,6 +229,76 @@ class Engine:
             cfg.source = source
         log.info("switched source to %s (%s, %dx%d)", mask_url(source), cam.name, cam.width, cam.height)
         return ""
+
+    # ------------------------------------------------------------------ body detector (live switch)
+    def set_person_model(self, name: str, imgsz: int | None = None) -> None:
+        """Switch the body detector (YOLO26-pose size / input) while running. The new one is built in the
+        background - seconds when its TensorRT engine is cached, minutes the first time - and installed between
+        two frames by the detect thread, keeping the tracker (so track ids, and the names on them, carry over).
+        The old one keeps running until then; on failure it simply stays."""
+        imgsz = int(imgsz or self.cfg.yolo_imgsz)
+        want = (str(name), imgsz)
+        if want == getattr(self, "person_model", None) and self._person_next is None:
+            self.person_swap = dict(state="", model=name, msg="")
+            return
+        cur = getattr(self, "person", None)
+        if cur is not None and getattr(cur, "cfg", None) is self.cfg and getattr(self, "person_model", None):
+            import copy
+            pinned = copy.copy(self.cfg)           # the running detector keeps its own model name / size (it may
+            pinned.yolo_model, pinned.yolo_imgsz = self.person_model   # build a shape for a new camera meanwhile)
+            cur.cfg = pinned
+        with self._person_lock:
+            if self.person_swap.get("state") == "building":
+                self._person_want = want           # picked up when the build in progress has finished
+                return
+            self._person_want = want
+            self.person_swap = dict(state="building", model=name, msg="")
+        threading.Thread(target=self._build_person, daemon=True, name="person-swap").start()
+
+    def _build_person(self) -> None:
+        import copy
+        while True:
+            with self._person_lock:
+                want = self._person_want
+            name, imgsz = want
+            cfg = copy.copy(self.cfg)               # its own copy: the running detector's cfg stays as it was
+            cfg.yolo_model, cfg.yolo_imgsz = name, imgsz
+            cam = getattr(self, "camera", None)
+            W = getattr(cam, "width", None) or cfg.cam_width
+            H = getattr(cam, "height", None) or cfg.cam_height
+            t0 = time.perf_counter()
+            try:
+                new = PersonTracker(cfg, W, H)
+                err = ""
+            except Exception as e:
+                new, err = None, str(e).splitlines()[0][:200] if str(e) else type(e).__name__
+                log.exception("could not load body detector %s@%d", name, imgsz)
+            with self._person_lock:
+                if self._person_want != want:       # changed again while building: build the newest
+                    continue
+                if new is None:
+                    self.person_swap = dict(state="error", model=name, msg=err)
+                    return
+                self._person_next = (new, want, time.perf_counter() - t0)
+                return
+
+    def _maybe_swap_person(self) -> None:
+        """Detect thread, between frames: install a body detector built by set_person_model."""
+        nxt = self._person_next
+        if nxt is None:
+            return
+        with self._person_lock:
+            nxt, self._person_next = self._person_next, None
+        if nxt is None:
+            return
+        new, want, build_s = nxt
+        old = self.person
+        if hasattr(old, "tracker") and hasattr(new, "tracker") and hasattr(new, "_tcls"):
+            new.tracker = old.tracker                # same tracks, same ids: names stay on the right people
+        self.person, self.person_model = new, want
+        self.devices["person"] = new.device_name
+        self.person_swap = dict(state="ok", model=want[0], msg="")
+        log.info("body detector now %s at %d px on %s (ready in %.1f s)", want[0], want[1], new.device_name, build_s)
 
     def stop(self):
         self.running = False
@@ -363,6 +437,7 @@ class Engine:
 
     def _process(self, frame, idx, ts, cam=None, media_pos=None):
         t0 = time.perf_counter()
+        self._maybe_swap_person()
         fut = self.face_pool.submit(self._pass1, frame)      # whole-frame face pass, alongside YOLO
         try:
             persons = self.person(frame)

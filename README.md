@@ -128,7 +128,7 @@ other body, a squashed face reading as nobody).
 
 | Look | Model | Purpose |
 |---|---|---|
-| Bodies + 17 keypoints | **YOLO26m-pose**, end-to-end (NMS-free) head, camera-shaped input (640x384 for 16:9), BoT-SORT | people, head position |
+| Bodies + 17 keypoints | **YOLO26l-pose** (Settings -> Body detector: m / l / x), end-to-end (NMS-free) head, camera-shaped input (640x384 for 16:9), BoT-SORT | people, head position |
 | Whole frame, 960 long side | SCRFD-10G | every face, including people the body detector missed |
 | Whole frame, 384 long side | SCRFD-10G | very close faces (too big for the detector at full size) |
 | Each tracked head, magnified to 256x256 | SCRFD-34G | far faces at the detector's best scale, accurate landmarks |
@@ -149,7 +149,7 @@ produces natively.
 
 | Stage | Model | Device | Latency |
 |---|---|---|---|
-| Person detection + keypoints + tracking | YOLO26m-pose at 640x384, BoT-SORT | RTX, TensorRT FP16 (+ CPU) | ~12 ms |
+| Person detection + keypoints + tracking | YOLO26l-pose at 640x384, BoT-SORT | RTX, TensorRT FP16 (+ CPU) | ~14 ms (m: 11, x: 23) |
 | Face detection, whole frame | SCRFD-10G at 960x544 + 384x224 | RTX, TensorRT FP16 | ~14 ms for both, parallel to YOLO |
 | Face detection, per head | SCRFD-34G at 256x256 | RTX, TensorRT FP16 | ~7 ms per head |
 | Face recognition #1 | AdaFace IR-101, WebFace12M (+ flip) | RTX, TensorRT FP16 | ~5 ms / face |
@@ -262,13 +262,18 @@ bumped, they are re-aligned by feature matching. Zones emit enter, leave and dwe
 into it.
 
 **Objects.** An open-vocabulary detector (YOLOE-26) runs at 1 Hz with people in view (0.2 Hz when the room is
-empty) on the iGPU. A governor slows it down if the pipeline feels it. You control it on the *Objects* page:
+empty). A governor slows it down if the pipeline feels it. You control it on the *Objects* page:
+* **Object detection** on/off (`scene_enable`), and **How often**: a slider from every 5 s to 5× a second
+  (`scene_hz`; the empty-room rate never exceeds it). Changes apply at once.
+* **Keep video smooth** (`scene_governor`, on by default): the governor slows detection when it raises the
+  pipeline frame time by more than `scene_budget_ms` (2 ms), and the card says when it has. Off forces the
+  chosen rate even if the video stutters.
 * **Common things**: switches for the built-in catalog (door, cell phone, cup, laptop, tv, ...). Classes
   that places or behaviours need stay on, with the reason shown.
 * **Custom words**: type anything to look for ("pizza box"). This needs the `clip` package, which
   `setup_models.py` installs.
-* **Drag a box**: drag over an object on a captured still and name it ("Sam's mug"). The object becomes its
-  own class. Add more boxes under the same name to strengthen it.
+* **Drag a box**: the picture is live; press and drag over an object (that frame freezes for the drag) and
+  name it ("Sam's mug"). The object becomes its own class. Add more boxes under the same name to strengthen it.
 
 Each change rebuilds the detector in the background, which takes seconds to a minute. The old detector keeps
 running until the new one swaps in. Rebuilding embeds the new entries and exports a new ONNX. Turn on the

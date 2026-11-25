@@ -120,6 +120,27 @@ Item {
                     }
                 }
                 SettingRow {
+                    id: bodyRow
+                    readonly property var models: ["yolo26m-pose", "yolo26l-pose", "yolo26x-pose"]
+                    readonly property var notes: [
+                        "Fast: the lightest model, for a busy GPU.",
+                        "Accurate (default): finds people further away and in harder poses.",
+                        "Max: the largest model. Best detection, but costs frame rate on this laptop."]
+                    readonly property var swap: (backend.stats && backend.stats.bodySwap) || ({})
+                    readonly property int current: Math.max(0, models.indexOf(page.s.yolo_model || "yolo26l-pose"))
+                    icon: "walk"; label: "Body detector"
+                    detail: swap.state === "building"
+                            ? "Switching… the first time a size is used it is downloaded and built for the GPU, which takes a few minutes. Detection keeps running meanwhile."
+                            : swap.state === "error"
+                              ? "Couldn't switch: " + (swap.msg || "see the log") + ". The previous detector is still in use."
+                              : notes[current]
+                    Segmented {
+                        options: ["Fast", "Accurate", "Max"]
+                        current: bodyRow.current
+                        onPicked: (i) => backend.setSetting("yolo_model", bodyRow.models[i])
+                    }
+                }
+                SettingRow {
                     icon: "walk"; label: "Re-identify by appearance"
                     detail: "Remember people by their clothing when their face isn't visible."
                     MacSwitch { checked: page.s.use_reid; onToggled: (v) => backend.setSetting("use_reid", v) }

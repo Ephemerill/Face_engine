@@ -899,6 +899,40 @@ def test_worker_governor_idle_sample_does_not_floor_people_rate():
     assert w.hz_eff >= w.cfg.scene_hz / 2 - 1e-9, w.hz_eff
 
 
+def test_worker_rate_setting_and_smoothing_switch():
+    """The Objects page slider (scene_hz) applies at once; 'Keep video smooth' off ignores the governor."""
+    w, eng, col = _worker()
+    person = [mk_view(1, ident=3)]
+
+    def timer(t):                                                  # every pass costs the pipeline 20 ms
+        return 30.0 + (20.0 if w.passes and 0 < t - w._last_detect <= 0.9 else 0.0)
+    t = _drive(w, eng, 0.0, 20.0, person, timer=timer)
+    assert abs(w.hz_eff - w.cfg.scene_min_hz) < 1e-9, w.hz_eff     # governed down to the floor
+    assert w.health()["hz_target"] == w.cfg.scene_hz and w.health()["governed"] is True
+    # smoothing off: the chosen rate, whatever the cost
+    w.cfg.scene_governor = False
+    w.cfg.scene_hz = 3.0
+    w.set_rate()
+    assert abs(w.hz_eff - 3.0) < 1e-9
+    n = w.passes
+    t = _drive(w, eng, t, t + 4.0, person, timer=timer, dt=0.1)
+    assert w.passes - n >= 10, w.passes - n                         # ~3 Hz for 4 s
+    assert abs(w.hz_eff - 3.0) < 1e-9 and w._gov_cap == 3.0         # the governor did not act
+    # smoothing back on: starts from the chosen rate, then the governor slows it again
+    w.cfg.scene_governor = True
+    w.set_rate()
+    assert abs(w.hz_eff - 3.0) < 1e-9
+    _drive(w, eng, t, t + 20.0, person, timer=timer, dt=0.1)
+    assert w.hz_eff < 3.0
+    # a slow setting: the idle rate never exceeds it, and 0 / silly values are clamped
+    w.cfg.scene_hz = 0.1
+    w.set_rate()
+    w._has_people = False
+    assert abs(w.base_hz - 0.1) < 1e-9
+    w.cfg.scene_hz = 0.0
+    assert w.target_hz == 0.05 and w.hz_eff > 0
+
+
 def test_worker_drops_detector_that_keeps_failing():
     w, eng, col = _worker()
     t = _drive(w, eng, 0.0, 1.5, [mk_view(1, ident=3)])

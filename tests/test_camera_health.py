@@ -394,6 +394,63 @@ def bare_engine():
     return eng
 
 
+def test_body_detector_live_switch_keeps_tracker():
+    """Settings -> Body detector: the new model is built in the background and installed between frames with the
+    old tracker (same track ids); a failed build leaves the old one running; a change mid-build builds the newest."""
+    import faceengine.engine as engine_mod
+    from faceengine.config import Config
+
+    built = []
+    gate = threading.Event()
+
+    class FakeTracker:
+        def __init__(self, cfg, w, h):
+            gate.wait(2)
+            if cfg.yolo_model == "broken-pose":
+                raise RuntimeError("no such model\nmore")
+            built.append((cfg.yolo_model, cfg.yolo_imgsz, w, h))
+            self.cfg, self.tracker, self._tcls = cfg, object(), object
+            self.device_name = f"trt:0 {cfg.yolo_model}"
+
+    eng = bare_engine()
+    eng.cfg = Config()
+    eng.cfg.yolo_model, eng.cfg.yolo_imgsz = "m-pose", 640
+    eng.camera = SimpleNamespace(width=1920, height=1080, stop=lambda: None)
+    old = FakeTracker.__new__(FakeTracker)
+    old.cfg, old.tracker, old._tcls, old.device_name = eng.cfg, object(), object, "trt:0 m"
+    eng.person, eng.person_model, eng.devices = old, ("m-pose", 640), {"person": "trt:0 m"}
+    eng._person_next, eng._person_lock = None, threading.Lock()
+    eng.person_swap = dict(state="", model="", msg="")
+    real = engine_mod.PersonTracker
+    engine_mod.PersonTracker = FakeTracker
+    try:
+        eng.cfg.yolo_model = "l-pose"                    # Bridge.setSetting saves first, then switches
+        eng.set_person_model("l-pose", 640)
+        assert eng.person_swap["state"] == "building"
+        assert old.cfg is not eng.cfg and old.cfg.yolo_model == "m-pose"    # the running one is pinned
+        eng.set_person_model("x-pose", 640)              # changed again mid-build: only the newest is installed
+        gate.set()
+        deadline = time.time() + 3
+        while eng._person_next is None and time.time() < deadline:
+            time.sleep(0.01)
+        eng._maybe_swap_person()
+        assert eng.person_model == ("x-pose", 640) and eng.person.tracker is old.tracker
+        assert eng.devices["person"] == "trt:0 x-pose" and eng.person_swap["state"] == "ok"
+        assert built[-1] == ("x-pose", 640, 1920, 1080)
+        eng.set_person_model("x-pose", 640)              # already running: nothing to do
+        assert eng._person_next is None and eng.person_swap["state"] == ""
+        cur = eng.person
+        eng.set_person_model("broken-pose", 640)
+        deadline = time.time() + 3
+        while eng.person_swap["state"] == "building" and time.time() < deadline:
+            time.sleep(0.01)
+        eng._maybe_swap_person()
+        assert eng.person is cur and eng.person_swap["state"] == "error" and "no such model" in eng.person_swap["msg"]
+    finally:
+        engine_mod.PersonTracker = real
+        gate.set()
+
+
 def test_frame_result_analysed_default_and_positional():
     r = FrameResult(FRAME, 3, 1.5, [], {"frame": 1.0}, None)
     assert r.analysed is True and r.idx == 3 and r.timings == {"frame": 1.0}
