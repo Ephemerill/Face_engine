@@ -118,7 +118,7 @@ Window {
 
                 PageHost { index: 0; LivePage { anchors.fill: parent; onOpenPerson: (id) => sheet.show(id)
                                                 onImportVideo: win.pickVideo(); onShowUnknown: win.page = 2
-                                                onTrackObject: { svc.captureStill(); win.page = 5 } } }
+                                                onTrackObject: win.page = 5 } }
                 PageHost { index: 1; PeoplePage { anchors.fill: parent; onOpenPerson: (id) => sheet.show(id) } }
                 PageHost { index: 2; UnknownPage { anchors.fill: parent; onOpenPerson: (id) => sheet.show(id) } }
                 PageHost { index: 3; EventsPage { anchors.fill: parent; onOpenPerson: (id) => sheet.show(id) } }

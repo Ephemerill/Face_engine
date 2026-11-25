@@ -618,6 +618,66 @@ def test_still_detections_match_the_still_and_source_switch_drops_it():
             svc.stop()
 
 
+def test_live_objects_page_freeze_newest_and_release():
+    """The Objects page is live: a press freezes exactly the on-screen (newest) frame, not the detector's older one,
+    and Track / Cancel release it so the page goes back to live."""
+    with _Tmp() as t:
+        sb, br, svc, eng = _rig(t)
+        try:
+            analysed = mk_res(0.5, [], wh=(640, 360), frame=textured(7, (640, 360)))
+            analysed.src = eng.camera
+            objs = (SceneObject("cup", 0.8, [0.1, 0.2, 0.2, 0.3]),)
+            lat = SceneResult(id(eng.camera), int(analysed.idx), 0.5, time.time(), (640, 360), objs, 12.0)
+            svc.scene.latest_pair = lambda: (lat, analysed)
+            sb.freezeStill(False)                                         # drag on empty space: what is on screen
+            assert np.array_equal(sb._still.frame, eng.result.frame) and sb.stillObjectsModel.count == 0
+            box_still = sb._still
+            sb.addVisualPrompt("Sam's mug", 0.1, 0.1, 0.4, 0.5)
+            sb.releaseStill()                                             # back to live right after Track
+            assert sb._still is None and sb.state["hasStill"] is False
+            assert box_still.frame is not None                            # the prompt keeps its own frame
+            sb.freezeStill(True)                                          # press on a detection: its own frame
+            assert np.array_equal(sb._still.frame, analysed.frame)
+            assert [r["key"] for r in sb.stillObjectsModel.items()] == ["cup#0"]
+            sb.releaseStill()
+            assert sb.stillObjectsModel.count == 0
+            sb.releaseStill()                                             # idempotent
+        finally:
+            sb.shutdown()
+            svc.stop()
+
+
+def test_extra_video_sinks_get_the_same_frame():
+    from faceengine.gui.bridge import Bridge
+
+    class Sink:
+        def __init__(self, dead=False):
+            self.frames, self.dead = [], dead
+
+        def setVideoFrame(self, vf):
+            if self.dead:
+                raise RuntimeError("Internal C++ object already deleted.")
+            self.frames.append(vf)
+
+    b = Bridge.__new__(Bridge)
+    b._sink, b._extra_sinks, b._vp = None, [], (640, 360)
+    live, objects, gone = Sink(), Sink(), Sink(dead=True)
+    b.setVideoSink(live)
+    b.addVideoSink(objects)
+    b.addVideoSink(objects)                                               # no duplicates
+    b.addVideoSink(live)                                                  # the main sink is never doubled
+    b.addVideoSink(gone)
+    frame = textured(3, (64, 36))
+    b._push_frame(frame)
+    b._push_frame(frame)
+    assert len(live.frames) == 2 and len(objects.frames) == 2
+    assert live.frames[0] is objects.frames[0]                            # one conversion, shared
+    assert gone not in b._extra_sinks                                     # a destroyed view is dropped
+    b.removeVideoSink(objects)
+    b._push_frame(frame)
+    assert len(objects.frames) == 2 and len(live.frames) == 3
+
+
 def test_vocab_conf_slot_and_no_rebuilder_state():
     with _Tmp() as t:
         sb, br, svc, _ = _rig(t)

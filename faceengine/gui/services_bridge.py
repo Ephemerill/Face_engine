@@ -670,6 +670,13 @@ class ServicesBridge(QObject):
     @Slot()
     def captureStill(self) -> None:
         """Freeze the newest camera frame (+ its placement) for editing: image://places/still?v=N."""
+        self.freezeStill(True)
+
+    @Slot(bool)
+    def freezeStill(self, prefer_scene: bool) -> None:
+        """Freeze a frame for editing. prefer_scene: use the object detector's last analysed frame when it is fresh,
+        so its boxes fit the picture exactly (click-to-track); otherwise the newest frame, i.e. exactly what the live
+        view shows at the moment the user pressed (drag-a-box on the live Objects page)."""
         eng = self._engine()
         res = getattr(eng, "result", None)
         frame = getattr(res, "frame", None)
@@ -679,7 +686,7 @@ class ServicesBridge(QObject):
         s = self._services()
         # prefer the frame the object detector last analysed, so its boxes (click-to-track) fit the picture exactly
         objects: tuple = ()
-        pair = self._scene_pair(s, eng)
+        pair = self._scene_pair(s, eng) if prefer_scene else None
         if pair is not None:
             lat, res = pair
             frame = res.frame
@@ -735,6 +742,17 @@ class ServicesBridge(QObject):
         st = self._still
         if st is None or time.time() - st.wall > float(max_age_s):
             self.captureStill()
+
+    @Slot()
+    def releaseStill(self) -> None:
+        """Back to live: drop the frozen still (Objects page after Track / Cancel)."""
+        if self._still is None:
+            return
+        self._still = None
+        self.stillObjectsModel.sync([])
+        self._pl_key = None
+        self._dirty = True
+        self._emit_state_still()
 
     def _check_still_source(self) -> None:
         """Drop the still when the source switched: it shows the previous camera's picture."""

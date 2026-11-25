@@ -178,6 +178,7 @@ class Bridge(QObject):
         self._boot_thread: threading.Thread | None = None
         self._status, self._error = "loading", ""
         self._sink: QVideoSink | None = None
+        self._extra_sinks: list[QVideoSink] = []      # other live views (Objects page), fed the same frame
         self._vp = (1280, 720)
         self._last_idx = -1
         self._frame_w, self._frame_h = 1920, 1080
@@ -637,6 +638,17 @@ class Bridge(QObject):
     def setVideoSink(self, sink):
         self._sink = sink
 
+    @Slot(QObject)
+    def addVideoSink(self, sink):
+        """A second live view (the Objects page). It gets the same QVideoFrame as Live: no extra conversion."""
+        if sink is not None and sink is not self._sink and sink not in self._extra_sinks:
+            self._extra_sinks.append(sink)
+
+    @Slot(QObject)
+    def removeVideoSink(self, sink):
+        if sink in self._extra_sinks:
+            self._extra_sinks.remove(sink)
+
     @Slot(float, float)
     def setViewport(self, w, h):
         self._vp = (max(64, int(w)), max(64, int(h)))
@@ -660,6 +672,12 @@ class Bridge(QObject):
         cv2.cvtColor(img, cv2.COLOR_BGR2BGRA, dst=dst)    # SIMD, releases the GIL, writes straight into the frame
         vf.unmap()
         self._sink.setVideoFrame(vf)
+        for extra in self._extra_sinks:
+            try:
+                extra.setVideoFrame(vf)
+            except RuntimeError:        # its QML item was destroyed
+                self._extra_sinks.remove(extra)
+                break
 
     # ------------------------------------------------------------------ per-frame tick (UI thread)
     def _tick(self):

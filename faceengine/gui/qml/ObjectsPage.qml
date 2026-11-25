@@ -1,10 +1,12 @@
 import QtQuick
 import QtQuick.Layouts
+import QtMultimedia
 import QtQuick.Controls.Basic
 import "."
 
 // Objects: what the object detector looks for. Common things are switches, custom words are typed in, and
-// anything else can be taught by dragging a box around it on the frozen still ("visual prompts"). Every change
+// anything else can be taught by dragging a box around it on the picture ("visual prompts"). The picture is live;
+// pressing on it freezes that exact frame for the drag, and Track / Cancel / Esc return to live. Every change
 // rebuilds the detector in the background (seconds to a minute); detection keeps running meanwhile.
 Item {
     id: page
@@ -19,9 +21,27 @@ Item {
     property bool dragging: false
     property bool asking: false
     readonly property real minPx: 16
+    // live vs frozen: the stage shows live video until the user presses on it (or clicks Pause)
+    property bool frozen: false
+    property bool autoFrozen: false      // frozen by the press itself: a plain click on nothing goes back to live
+    property var pressHit: null          // the live detection under the press (click-to-track)
+    readonly property bool showStill: frozen && st.hasStill === true
+    readonly property bool running: backend.status === "running"
+
+    function freeze(preferScene, auto) {
+        svc.freezeStill(preferScene)
+        frozen = true
+        autoFrozen = auto
+    }
+    function goLive() {
+        if (!frozen) return
+        frozen = false
+        autoFrozen = false
+        svc.releaseStill()
+    }
 
     function cap(s) { return !s ? "" : s.length <= 2 ? s.toUpperCase() : s.charAt(0).toUpperCase() + s.slice(1) }
-    function cancelBox() { dragging = false; asking = false; nameField.text = "" }
+    function cancelBox() { dragging = false; asking = false; nameField.text = ""; pressHit = null; goLive() }
     function ask(prefill) {
         asking = true
         nameField.text = prefill || ""
@@ -38,9 +58,9 @@ Item {
     onVisibleChanged: {
         if (!visible) { cancelBox(); return }
         svc.resortVocab()
-        if (backend.status === "running") svc.refreshStill(120)    // none yet, or a stale one after a long gap
     }
-    Shortcut { sequence: "Esc"; enabled: page.visible && (page.dragging || page.asking); onActivated: page.cancelBox() }
+    Shortcut { sequence: "Esc"; enabled: page.visible && (page.dragging || page.asking || page.frozen)
+               onActivated: page.cancelBox() }
 
     component BellToggle: Rectangle {
         id: bt
@@ -101,7 +121,12 @@ Item {
         anchors.right: parent.right
         title: "Objects"
         subtitle: "Things the camera looks for · drag a box on the picture to track something new"
-        MacButton { icon: "camera"; text: "Capture view"; onClicked: { page.cancelBox(); svc.captureStill() } }
+        MacButton {
+            icon: "camera"
+            text: page.frozen ? "Back to live" : "Pause"
+            enabled: page.running || page.frozen
+            onClicked: page.frozen ? page.cancelBox() : page.freeze(true, false)
+        }
     }
 
     RowLayout {
@@ -119,7 +144,9 @@ Item {
             id: stageArea
             Layout.fillWidth: true
             Layout.fillHeight: true
-            readonly property real ar: Math.max(0.2, (page.st.stillW || 16) / Math.max(1, page.st.stillH || 9))
+            readonly property real ar: page.showStill
+                ? Math.max(0.2, (page.st.stillW || 16) / Math.max(1, page.st.stillH || 9))
+                : (vo.sourceRect.width > 0 ? Math.max(0.2, vo.sourceRect.width / Math.max(1, vo.sourceRect.height)) : 16 / 9)
             Rectangle {
                 id: stage
                 anchors.centerIn: parent
@@ -127,10 +154,19 @@ Item {
                 height: width / stageArea.ar
                 radius: 14
                 color: "#0B0B0C"
+                VideoOutput {               // live: the same frames as the Live page (one conversion, two views)
+                    id: vo
+                    anchors.fill: parent
+                    fillMode: VideoOutput.PreserveAspectFit
+                    visible: !page.showStill
+                    Component.onCompleted: backend.addVideoSink(vo.videoSink)
+                    Component.onDestruction: backend.removeVideoSink(vo.videoSink)
+                }
                 Image {
                     id: still
                     anchors.fill: parent
-                    source: page.st.hasStill ? "image://places/still?v=" + page.st.stillVersion : ""
+                    visible: page.showStill
+                    source: page.showStill ? "image://places/still?v=" + page.st.stillVersion : ""
                     fillMode: Image.PreserveAspectFit
                     cache: false
                     smooth: true
@@ -138,16 +174,17 @@ Item {
                 }
                 Item {
                     id: area
-                    x: (still.width - still.paintedWidth) / 2
-                    y: (still.height - still.paintedHeight) / 2
-                    width: still.paintedWidth
-                    height: still.paintedHeight
-                    visible: page.st.hasStill === true
+                    x: page.showStill ? (still.width - still.paintedWidth) / 2 : vo.contentRect.x
+                    y: page.showStill ? (still.height - still.paintedHeight) / 2 : vo.contentRect.y
+                    width: page.showStill ? still.paintedWidth : vo.contentRect.width
+                    height: page.showStill ? still.paintedHeight : vo.contentRect.height
+                    visible: page.showStill || page.running
 
                     ObjectOverlay {
                         id: dets
                         anchors.fill: parent
-                        model: svc.stillObjects       // detections of exactly this still, so click-to-track crops the right region
+                        // frozen: detections of exactly this still, so click-to-track crops the right region
+                        model: page.showStill ? svc.stillObjects : svc.sceneObjects
                         showConf: true
                         opacity: page.dragging || page.asking ? 0.35 : 1
                     }
@@ -159,18 +196,28 @@ Item {
                         hoverEnabled: true
                         function nx(x) { return Math.max(0, Math.min(1, x / Math.max(1, width))) }
                         function ny(y) { return Math.max(0, Math.min(1, y / Math.max(1, height))) }
-                        onPressed: (m) => { page.ax = page.bx = nx(m.x); page.ay = page.by = ny(m.y); page.dragging = true }
+                        onPressed: (m) => {
+                            var px = nx(m.x), py = ny(m.y)
+                            page.pressHit = dets.hit(px, py)
+                            // freeze the frame being looked at. On a detection, prefer the detector's own frame so the
+                            // box fits it exactly; otherwise the newest frame (what is on screen right now).
+                            if (!page.frozen) page.freeze(page.pressHit !== null, true)
+                            page.ax = page.bx = px; page.ay = page.by = py; page.dragging = true
+                        }
                         onPositionChanged: (m) => { if (page.dragging) { page.bx = nx(m.x); page.by = ny(m.y) } }
-                        onCanceled: page.dragging = false
+                        onCanceled: { page.dragging = false; if (page.autoFrozen) page.cancelBox() }
                         onReleased: (m) => {
                             if (!page.dragging) return
                             page.dragging = false
                             var wpx = Math.abs(page.bx - page.ax) * width, hpx = Math.abs(page.by - page.ay) * height
                             if (wpx >= page.minPx && hpx >= page.minPx) { page.ask(""); return }
-                            var o = dets.hit(page.ax, page.ay)          // a click on a detection: track more like it
+                            // a click on a detection: track more like it (the still's own box when it has one)
+                            var o = (page.showStill ? dets.hit(page.ax, page.ay) : null) || page.pressHit
                             if (o) {
                                 page.ax = o.x1; page.ay = o.y1; page.bx = o.x2; page.by = o.y2
                                 page.ask(o.kind === "visual" ? o.name : "")
+                            } else if (page.autoFrozen) {
+                                page.cancelBox()                        // a click on nothing: straight back to live
                             }
                         }
                     }
@@ -272,7 +319,7 @@ Item {
                     anchors.centerIn: parent
                     width: Math.min(parent.width - 40, 360)
                     spacing: 12
-                    visible: !page.st.hasStill
+                    visible: !page.showStill && !page.running
                     Rectangle {
                         anchors.horizontalCenter: parent.horizontalCenter
                         width: 56; height: 56; radius: 28
@@ -282,28 +329,22 @@ Item {
                     Text {
                         width: parent.width
                         horizontalAlignment: Text.AlignHCenter
-                        text: "Capture the view to start"
+                        text: "Waiting for the camera"
                         color: "white"; font.family: Theme.font; font.pixelSize: 15; font.weight: Font.DemiBold
                     }
                     Text {
                         width: parent.width
                         horizontalAlignment: Text.AlignHCenter
                         wrapMode: Text.WordWrap
-                        text: "Then drag a box around anything you want the camera to keep track of."
+                        text: "Once the picture is live, drag a box around anything you want the camera to keep track of."
                         color: Qt.rgba(1, 1, 1, 0.66); font.family: Theme.font; font.pixelSize: 12
-                    }
-                    MacButton {
-                        anchors.horizontalCenter: parent.horizontalCenter
-                        kind: "primary"; icon: "camera"; text: "Capture view"
-                        visible: backend.status === "running"
-                        onClicked: svc.captureStill()
                     }
                 }
                 Rectangle {
                     anchors.horizontalCenter: parent.horizontalCenter
                     anchors.bottom: parent.bottom
                     anchors.bottomMargin: 12
-                    visible: page.st.hasStill === true && !page.asking
+                    visible: (page.showStill || page.running) && !page.asking
                     width: Math.min(parent.width - 24, hintText.implicitWidth + 24)
                     height: 26
                     radius: 13
@@ -318,7 +359,8 @@ Item {
                         horizontalAlignment: Text.AlignHCenter
                         elide: Text.ElideRight
                         text: page.dragging ? "Release to track what's in the box · Esc cancels"
-                                            : "Drag a box around something to track it · click a detection to track more like it"
+                            : page.showStill ? "Paused · drag a box around something to track it · Esc goes back to live"
+                            : "Live · drag a box around something to track it · click a detection to track more like it"
                         color: Qt.rgba(1, 1, 1, 0.85); font.family: Theme.font; font.pixelSize: 11
                     }
                 }
