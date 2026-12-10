@@ -18,10 +18,14 @@ models/*.xml
 models/*.bin
 models/_cache/
 models/_dl/
+models/*_openvino_model/
 
-# Build output (rebuild with launcher/build.bat)
-FaceEngine.exe
+# Build output: FaceEngine.exe (the launcher, rebuilt with launcher/build.bat) is committed so a fresh clone runs
 *.exe
+!/FaceEngine.exe
+
+# Local uv installed by setup.bat
+/.uv/
 
 # Editors / OS
 .vscode/

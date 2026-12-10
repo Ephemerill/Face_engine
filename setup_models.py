@@ -204,12 +204,29 @@ def get_yolo(name: str, imgsz: int):
     if not e2e_pt.exists():
         shutil.copy(pt, e2e_pt)
     model = YOLO(str(e2e_pt))
+    if _cuda_available():
+        try:
+            out = model.export(format="engine", half=True, imgsz=imgsz, device=0, workspace=2, simplify=True, nms=False)
+            print(f"[ok] {Path(out).name} (TensorRT FP16, end-to-end)")
+            return
+        except Exception as e:  # keep going: the runtime falls back to OpenVINO / PyTorch
+            print(f"[warn] TensorRT export failed ({e}); exporting OpenVINO instead")
+    else:
+        print("  no NVIDIA GPU: exporting the body detector for OpenVINO (Intel iGPU / NPU / CPU)")
+    ov_dir = MODELS / f"{name}-e2e_openvino_model"
+    if ov_dir.exists():
+        print(f"[ok] {ov_dir.name}")
+        return
+    out = model.export(format="openvino", half=True, imgsz=imgsz, nms=False)
+    print(f"[ok] {Path(out).name} (OpenVINO FP16, end-to-end)")
+
+
+def _cuda_available() -> bool:
     try:
-        out = model.export(format="engine", half=True, imgsz=imgsz, device=0, workspace=2, simplify=True, nms=False)
-        print(f"[ok] {Path(out).name} (TensorRT FP16, end-to-end)")
-    except Exception as e:  # keep going: the runtime falls back to OpenVINO / PyTorch
-        print(f"[warn] TensorRT export failed ({e}); exporting OpenVINO instead")
-        model.export(format="openvino", half=True, imgsz=imgsz)
+        import torch
+        return torch.cuda.is_available()
+    except Exception:
+        return False
 
 
 def _run_module(module: str, args: list[str], timeout: float = 3600.0) -> tuple[int, str]:
@@ -364,7 +381,8 @@ def main():
         if a.yoloe:
             cfg.scene_model = a.yoloe
         get_yoloe(cfg.scene_model, default_active_names(cfg),
-                  input_size(cfg.cam_width, cfg.cam_height, cfg.scene_imgsz), build_trt=not a.yoloe_no_trt, cfg=cfg)
+                  input_size(cfg.cam_width, cfg.cam_height, cfg.scene_imgsz),
+                  build_trt=not a.yoloe_no_trt and _cuda_available(), cfg=cfg)
     print("All models ready.")
 
 

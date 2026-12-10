@@ -1,0 +1,4 @@
+# No NVIDIA GPU: models run on OpenVINO (Intel NPU / iGPU / CPU) and ONNX Runtime CPU.
+# Install CPU torch + torchvision first (the plain PyPI wheels on Windows are CPU builds).
+-r requirements.txt
+onnxruntime

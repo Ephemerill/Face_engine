@@ -44,6 +44,14 @@ def PersonTracker(cfg: Config, frame_w: int | None = None, frame_h: int | None =
     return UltralyticsPersonTracker(cfg)
 
 
+def _cuda_available() -> bool:
+    try:
+        import torch
+        return torch.cuda.is_available()
+    except Exception:
+        return False
+
+
 class UltralyticsPersonTracker:
     building = False
 
@@ -51,12 +59,18 @@ class UltralyticsPersonTracker:
         from ultralytics import YOLO
         self.cfg = cfg
         # prefer the end-to-end (NMS-free) export: classical NMS merges overlapping people
+        # TensorRT engines need an NVIDIA GPU; the OpenVINO export (setup_models.py on other hardware) runs on
+        # Intel iGPU / NPU / CPU
         cands = [MODELS / f"{cfg.yolo_model}-e2e.engine", MODELS / f"{cfg.yolo_model}.engine",
-                 MODELS / f"{cfg.yolo_model}.pt"]
+                 MODELS / f"{cfg.yolo_model}-e2e_openvino_model", MODELS / f"{cfg.yolo_model}.pt"]
+        if not _cuda_available():
+            cands = [p for p in cands if p.suffix != ".engine"]
         path = next((p for p in cands if p.exists()), f"{cfg.yolo_model}.pt")
         self.model = YOLO(str(path), task="pose")
-        self.end2end = str(path).endswith("-e2e.engine") or str(path).endswith(".pt")
-        self.device_name = "trt:0 (ultralytics)" if str(path).endswith(".engine") else "torch"
+        s = str(path)
+        self.end2end = s.endswith(("-e2e.engine", "-e2e_openvino_model", ".pt"))
+        self.device_name = ("trt:0 (ultralytics)" if s.endswith(".engine") else
+                            "openvino (ultralytics)" if s.endswith("_openvino_model") else "torch")
         ycfg = MODELS / "_cache" / "tracker.yaml"
         ycfg.parent.mkdir(parents=True, exist_ok=True)
         ycfg.write_text(

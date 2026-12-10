@@ -1,0 +1,6 @@
+# NVIDIA GPU. Install torch + torchvision from the CUDA 12.8 index first (RTX 50 series needs cu128):
+#   uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+-r requirements.txt
+tensorrt-cu12>=10.0
+nvidia-modelopt
+onnxruntime-gpu

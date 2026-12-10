@@ -1,4 +1,5 @@
 // Native launcher for Face Engine: runs the project venv (pythonw, no console) on app.py (the GUI).
+// On a fresh clone (no .venv yet) it offers to run setup.bat first, so clone + double-click just works.
 // Build: launcher\build.bat   ->   FaceEngine.exe in the project root.
 using System;
 using System.Diagnostics;
@@ -26,12 +27,25 @@ static class Launcher
                                 MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return 0;
             }
-            if (!File.Exists(py) || !File.Exists(script))
+            if (!File.Exists(script))
             {
-                MessageBox.Show("Could not find the Python environment or app.py next to this exe:\n" + root +
+                MessageBox.Show("Could not find app.py next to this exe:\n" + root +
                                 "\n\nKeep FaceEngine.exe in the Face_engine project folder.", "Face Engine",
                                 MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return 1;
+            }
+            // First run (fresh clone) or an interrupted setup: setup.bat drops this flag while it works.
+            string pending = Path.Combine(root, @".venv\.setup_pending");
+            if (!File.Exists(py) || File.Exists(pending))
+            {
+                int rc = RunSetup(root);
+                if (rc != 0) return rc;
+                if (!File.Exists(py) || File.Exists(pending))
+                {
+                    MessageBox.Show("Setup did not finish. Run setup.bat in the project folder to see what went wrong.",
+                                    "Face Engine", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return 1;
+                }
             }
 
             var psi = new ProcessStartInfo
@@ -62,6 +76,48 @@ static class Launcher
                                 MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return 1;
             }
+        }
+    }
+
+    // Runs setup.bat in a visible console and waits for it. Returns 0 when setup succeeded.
+    static int RunSetup(string root)
+    {
+        string bat = Path.Combine(root, "setup.bat");
+        if (!File.Exists(bat))
+        {
+            MessageBox.Show("Face Engine is not set up yet and setup.bat is missing from:\n" + root, "Face Engine",
+                            MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return 1;
+        }
+        var answer = MessageBox.Show(
+            "Face Engine needs a one-time setup before the first start.\n\n" +
+            "It installs Python, PyTorch (CUDA) and the other libraries into this folder, then downloads " +
+            "and prepares the AI models. That is several GB and takes roughly 10-30 minutes; a window " +
+            "shows the progress.\n\nAn NVIDIA (RTX) GPU is required.\n\nSet up now?",
+            "Face Engine - first run", MessageBoxButtons.OKCancel, MessageBoxIcon.Information);
+        if (answer != DialogResult.OK) return 1;
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+            Arguments = "/c \"\"" + bat + "\" /launcher\"",
+            WorkingDirectory = root,
+            UseShellExecute = false,
+            CreateNoWindow = false,
+        };
+        try
+        {
+            using (var p = Process.Start(psi))
+            {
+                p.WaitForExit();
+                return p.ExitCode;  // setup.bat already explained any failure in its window
+            }
+        }
+        catch (Exception e)
+        {
+            MessageBox.Show("Failed to start setup:\n" + e.Message, "Face Engine",
+                            MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return 1;
         }
     }
 

@@ -1,10 +1,10 @@
-# torch/torchvision: install from the CUDA index first (see README)
+# Common packages. Install one of the hardware sets instead, which include this file:
+#   requirements-nvidia.txt   NVIDIA GPU (TensorRT / CUDA); torch from the CUDA index first (see README)
+#   requirements-cpu.txt      no NVIDIA GPU (OpenVINO on Intel NPU / iGPU / any CPU)
+# setup.bat picks the right one automatically.
 ultralytics>=8.4.200
-tensorrt-cu12>=10.0
-nvidia-modelopt
 openvino>=2025.0
 onnx
-onnxruntime-gpu
 onnxslim
 opencv-python
 numpy

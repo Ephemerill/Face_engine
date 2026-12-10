@@ -4,6 +4,13 @@ Real-time person + face detection, tracking and recognition with identity contin
 a Core Ultra 7 165H laptop (Intel AI Boost NPU, Intel iGPU, RTX A500 4 GB), but it sizes itself to
 whatever camera is attached: laptop webcam, USB camera, or a network stream.
 
+**Quick start (Windows):** `git clone https://github.com/Ephemerill/Face_engine.git`, then double-click
+`FaceEngine.exe`. On the first start it offers a one-time setup (`setup.bat`, 10-30 min, several GB)
+that installs Python and every package into the folder and downloads the models. Nothing has to be
+preinstalled. It picks the build for the hardware: with an NVIDIA GPU (RTX 50 series included),
+CUDA 12.8 + TensorRT; without one, OpenVINO on the Intel NPU / iGPU / CPU. Intel NPU/iGPU offload is
+used on either build when present.
+
 **Double-click `FaceEngine.exe`** to open the app. It's a small native launcher that runs this folder's
 `.venv` on `app.py`, so keep it in the project folder (a desktop shortcut to it is fine). Only one
 instance can run, and if the engine exits with an error the launcher shows the end of the log
@@ -359,10 +366,16 @@ The event layer has its own tests:
 
 ## Setup from scratch
 
+`setup.bat` (or `FaceEngine.exe` on first start) does all of this. By hand:
 ```
 uv venv .venv --python 3.12
+rem NVIDIA GPU:
 uv pip install --python .venv\Scripts\python.exe torch torchvision --index-url https://download.pytorch.org/whl/cu128
-uv pip install --python .venv\Scripts\python.exe -r requirements.txt
+uv pip install --python .venv\Scripts\python.exe -r requirements-nvidia.txt
+rem no NVIDIA GPU (OpenVINO on Intel NPU / iGPU / CPU):
+uv pip install --python .venv\Scripts\python.exe torch torchvision
+uv pip install --python .venv\Scripts\python.exe -r requirements-cpu.txt
+
 .venv\Scripts\python setup_models.py
 ```
 `setup_models.py` downloads the models (pinned by hash where they were vetted) and exports them.
