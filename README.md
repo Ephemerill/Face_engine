@@ -11,6 +11,10 @@ preinstalled. It picks the build for the hardware: with an NVIDIA GPU (RTX 50 se
 CUDA 12.8 + TensorRT; without one, OpenVINO on the Intel NPU / iGPU / CPU. Intel NPU/iGPU offload is
 used on either build when present.
 
+If Windows says it "cannot access the specified device, path, or file" when you open the exe, the PC's
+policy (common on managed university / company machines) blocks unsigned programs: double-click
+`start.bat` instead, which does the same thing.
+
 **Double-click `FaceEngine.exe`** to open the app. It's a small native launcher that runs this folder's
 `.venv` on `app.py`, so keep it in the project folder (a desktop shortcut to it is fine). Only one
 instance can run, and if the engine exits with an error the launcher shows the end of the log
